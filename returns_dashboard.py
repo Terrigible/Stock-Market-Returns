@@ -1501,6 +1501,24 @@ def update_bootstrap_accumulation_strategies(
     return strategies, strategy_options
 
 
+clientside_callback(
+    ClientsideFunction(
+        namespace="visibility", function_name="updateBootstrapLogScaleVisibility"
+    ),
+    Output("bootstrap-accumulation-log-scale-switch", "style"),
+    Input("bootstrap-accumulation-y-var-selection", "value"),
+)
+
+
+clientside_callback(
+    ClientsideFunction(
+        namespace="visibility", function_name="updateBootstrapLogScaleVisibility"
+    ),
+    Output("bootstrap-withdrawal-log-scale-switch", "style"),
+    Input("bootstrap-withdrawal-y-var-selection", "value"),
+)
+
+
 def update_bootstrap_strategy_graph(
     strategy_strs: list[str],
     strategy_options: dict[str, str],
@@ -1550,7 +1568,9 @@ def update_bootstrap_strategy_graph(
             showlegend=True,
             legend=go.layout.Legend(x=0, valign="top", bgcolor="rgba(255,255,255,0.5)"),
             yaxis_side="right",
-            yaxis_type="log" if log_scale else "linear",
+            yaxis_type="log"
+            if y_var == BootstrapYVar.PORTFOLIO_VALUES and log_scale
+            else "linear",
             margin=go.layout.Margin(t=90, b=30, l=10, r=90, autoexpand=True),
         ),
     }
