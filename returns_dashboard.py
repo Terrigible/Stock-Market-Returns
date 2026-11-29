@@ -1501,14 +1501,22 @@ def update_bootstrap_accumulation_strategies(
     return strategies, strategy_options
 
 
-for phase in ("accumulation", "withdrawal"):
-    clientside_callback(
-        ClientsideFunction(
-            namespace="visibility", function_name="updateBootstrapLogScaleVisibility"
-        ),
-        Output(f"bootstrap-{phase}-log-scale-switch", "style"),
-        Input(f"bootstrap-{phase}-y-var-selection", "value"),
-    )
+clientside_callback(
+    ClientsideFunction(
+        namespace="visibility", function_name="updateBootstrapLogScaleVisibility"
+    ),
+    Output("bootstrap-accumulation-log-scale-switch", "style"),
+    Input("bootstrap-accumulation-y-var-selection", "value"),
+)
+
+
+clientside_callback(
+    ClientsideFunction(
+        namespace="visibility", function_name="updateBootstrapLogScaleVisibility"
+    ),
+    Output("bootstrap-withdrawal-log-scale-switch", "style"),
+    Input("bootstrap-withdrawal-y-var-selection", "value"),
+)
 
 
 def update_bootstrap_strategy_graph(
