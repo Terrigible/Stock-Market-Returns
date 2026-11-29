@@ -129,6 +129,18 @@ window.dash_clientside = Object.assign({}, window.dash_clientside, {
                 return { display: yVar === "max_drawdown" ? "block" : "none" };
             },
 
+        updateBootstrapLogScaleVisibility:
+            /**
+             * Hides the log scale switch for bootstrap drawdowns.
+             *
+             * @param {string} yVar The selected y-axis variable.
+             *   Compared against Python enum BootstrapYVar.MAX_DRAWDOWN.
+             * @returns {Object} Style object for the switch.
+             */
+            function (yVar) {
+                return { display: yVar === "max_drawdown" ? "none" : "block" };
+            },
+
         updateRollingReturnsDistributionChartTypeVisibility:
             /**
              * Shows chart type container for distribution presentation.
