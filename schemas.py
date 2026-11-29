@@ -605,42 +605,10 @@ def convert_percent_to_decimal(v: float) -> float:
     return v / 100
 
 
-def _load_strategy_history(
-    portfolio: Portfolio,
-    currency: Currency,
-    *,
-    needs_cpi: bool,
-    needs_cash: bool = False,
-) -> pl.DataFrame:
-    df = portfolio.load_series(Interval.MONTHLY, currency, False).rename(
-        {"price": "strategy"}
-    )
-    if needs_cpi:
-        df = df.join(load_cpi(currency), on="date", maintain_order="left")
-    else:
-        df = df.with_columns(cpi=pl.lit(1.0))
-    if needs_cash:
-        cash = (
-            load_fed_funds_returns()
-            if currency == Currency.USD
-            else load_sgd_interest_rates_returns()
-        ).pipe(resample_bme)
-        df = df.join(cash.rename({"price": "cash"}), on="date", maintain_order="left")
-    else:
-        df = df.with_columns(cash=pl.lit(1.0))
-    return df
-
-
-class BaseAccumulationStrategy(BaseModel):
-    strategy_phase: Literal["Accumulation"] = "Accumulation"
+class BaseStrategy(BaseModel):
     strategy_portfolio: Portfolio
     currency: Currency
-    investment_amount: float = Field(default=0, ge=0)
-    monthly_investment: float = Field(default=0, ge=0)
-    adjust_monthly_investment_for_inflation: bool = False
     coast_duration: int = Field(ge=0)
-    dca_duration: int = Field(ge=0)
-    dca_interval: int = Field(default=1, ge=1)
     adjust_portfolio_value_for_inflation: bool = False
     variable_transaction_fees: Annotated[
         float, AfterValidator(convert_percent_to_decimal)
@@ -654,6 +622,41 @@ class BaseAccumulationStrategy(BaseModel):
     def serialize_fee_percent(self, value: float) -> float:
         # Serialized strategies use the same percentage units as form inputs.
         return value * 100
+
+    def load_strategy_history(
+        self,
+        *,
+        needs_cpi: bool,
+        needs_cash: bool = False,
+    ) -> pl.DataFrame:
+        df = self.strategy_portfolio.load_series(
+            Interval.MONTHLY, self.currency, False
+        ).rename({"price": "strategy"})
+        if needs_cpi:
+            df = df.join(load_cpi(self.currency), on="date", maintain_order="left")
+        else:
+            df = df.with_columns(cpi=pl.lit(1.0))
+        if needs_cash:
+            cash = (
+                load_fed_funds_returns()
+                if self.currency == Currency.USD
+                else load_sgd_interest_rates_returns()
+            ).pipe(resample_bme)
+            df = df.join(
+                cash.rename({"price": "cash"}), on="date", maintain_order="left"
+            )
+        else:
+            df = df.with_columns(cash=pl.lit(1.0))
+        return df
+
+
+class BaseAccumulationStrategy(BaseStrategy):
+    strategy_phase: Literal["Accumulation"] = "Accumulation"
+    investment_amount: float = Field(default=0, ge=0)
+    monthly_investment: float = Field(default=0, ge=0)
+    adjust_monthly_investment_for_inflation: bool = False
+    dca_duration: int = Field(ge=0)
+    dca_interval: int = Field(default=1, ge=1)
 
     @computed_field
     @property
@@ -677,9 +680,7 @@ class BaseAccumulationStrategy(BaseModel):
 
 class AccumulationBacktestStrategy(BaseAccumulationStrategy):
     def simulate(self) -> pl.DataFrame:
-        df = _load_strategy_history(
-            self.strategy_portfolio,
-            self.currency,
+        df = self.load_strategy_history(
             needs_cpi=self.adjust_monthly_investment_for_inflation
             or self.adjust_portfolio_value_for_inflation,
             needs_cash=self.monthly_investment > 0
@@ -725,9 +726,7 @@ class AccumulationBootstrapStrategy(BaseAccumulationStrategy):
 
     def simulate(self) -> np.ndarray:
         df = (
-            _load_strategy_history(
-                self.strategy_portfolio,
-                self.currency,
+            self.load_strategy_history(
                 needs_cpi=self.adjust_monthly_investment_for_inflation
                 or self.adjust_portfolio_value_for_inflation,
                 needs_cash=self.monthly_investment > 0
@@ -766,29 +765,13 @@ class AccumulationBootstrapStrategy(BaseAccumulationStrategy):
         return portfolio_values
 
 
-class BaseWithdrawalStrategy(BaseModel):
+class BaseWithdrawalStrategy(BaseStrategy):
     strategy_phase: Literal["Withdrawal"] = "Withdrawal"
-    strategy_portfolio: Portfolio
-    currency: Currency
     initial_capital: float = Field(ge=0)
-    coast_duration: int = Field(ge=0)
     monthly_withdrawal: float = Field(ge=0)
     adjust_withdrawals_for_inflation: bool = False
-    adjust_portfolio_value_for_inflation: bool = False
     withdrawal_duration: int = Field(ge=0)
     withdrawal_interval: int = Field(default=1, ge=1)
-    variable_transaction_fees: Annotated[
-        float, AfterValidator(convert_percent_to_decimal)
-    ] = Field(default=0, ge=0)
-    fixed_transaction_fees: float = Field(default=0, ge=0)
-    annualised_holding_fees: Annotated[
-        float, AfterValidator(convert_percent_to_decimal)
-    ] = Field(default=0, ge=0)
-
-    @field_serializer("variable_transaction_fees", "annualised_holding_fees")
-    def serialize_fee_percent(self, value: float) -> float:
-        # Serialized strategies use the same percentage units as form inputs.
-        return value * 100
 
     @computed_field
     @property
@@ -812,9 +795,7 @@ class BaseWithdrawalStrategy(BaseModel):
 
 class WithdrawalBacktestStrategy(BaseWithdrawalStrategy):
     def simulate(self) -> pl.DataFrame:
-        df = _load_strategy_history(
-            self.strategy_portfolio,
-            self.currency,
+        df = self.load_strategy_history(
             needs_cpi=self.adjust_withdrawals_for_inflation
             or self.adjust_portfolio_value_for_inflation,
         )
@@ -855,9 +836,7 @@ class WithdrawalBootstrapStrategy(BaseWithdrawalStrategy):
         )
 
     def simulate(self) -> np.ndarray:
-        df = _load_strategy_history(
-            self.strategy_portfolio,
-            self.currency,
+        df = self.load_strategy_history(
             needs_cpi=self.adjust_withdrawals_for_inflation
             or self.adjust_portfolio_value_for_inflation,
         )
