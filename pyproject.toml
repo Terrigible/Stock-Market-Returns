@@ -3,20 +3,20 @@ name = "stock-market-returns"
 version = "0.1.0"
 description = "Add your description here"
 readme = "README.md"
-requires-python = "==3.13.16"
+requires-python = "==3.13.18"
 dependencies = [
     "dash-bootstrap-components>=2.0.4",
-    "dash[compress]>=4.4.1",
-    "curl-cffi>=0.16.3",
-    "plotly>=7.1.0",
+    "dash[compress]>=4.5.2",
+    "curl-cffi>=0.17.0",
+    "plotly>=7.2.0",
     "scipy>=1.18.1",
-    "yfinance>=1.7.0",
-    "polars>=2.0.0",
-    "fastexcel>=0.21.0",
-    "lxml>=6.1.3",
-    "numba>=0.68.0",
+    "yfinance>=1.8.0",
+    "polars>=2.2.0",
+    "fastexcel>=0.22.0",
+    "lxml>=6.2.1",
+    "numba>=0.68.1",
     "orjson>=3.13.0",
-    "pydantic>=2.14.1",
+    "pydantic>=2.14.4",
     "beautifulsoup4>=4.15.0",
 ]
 
@@ -25,14 +25,14 @@ dev = [
     "ipykernel>=7.4.0",
     "matplotlib>=3.11.2",
     "nbformat>=5.11.1",
-    "prek>=0.5.7",
+    "prek>=0.6.0",
     "pyright>=1.1.414",
-    "ruff>=0.17.2",
-    "selenium>=4.51.0",
+    "ruff>=0.17.6",
+    "selenium>=4.54.0",
     "snakeviz>=2.2.2",
 ]
 prod = [
-    "gunicorn>=26.2.0",
+    "gunicorn>=27.0.1",
 ]
 
 [tool.ruff.lint]
