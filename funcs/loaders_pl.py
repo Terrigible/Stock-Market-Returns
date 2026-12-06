@@ -1,8 +1,15 @@
 import asyncio
 import datetime
 import json
+import logging
 import os
 import re
+import tempfile
+import threading
+import time
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from enum import StrEnum
 from functools import lru_cache
 from json import JSONDecodeError
 from typing import TypedDict
@@ -12,6 +19,164 @@ import yfinance as yf
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 from scipy.interpolate import pchip_interpolate
+
+logger = logging.getLogger(__name__)
+
+CSV_REFRESH_COOLDOWN_SECONDS = 3600.0
+MARKET_DATA_CACHE_TTL_SECONDS = 6 * 3600.0
+
+_REFRESH_ERRORS = (
+    requests.errors.RequestsError,
+    JSONDecodeError,
+    KeyError,
+    ValueError,
+    OSError,
+    pl.exceptions.PolarsError,
+)
+
+
+class _CsvRefreshState(StrEnum):
+    IDLE = "idle"
+    REFRESHING = "refreshing"
+
+
+@dataclass
+class _CsvCacheEntry:
+    state: _CsvRefreshState = _CsvRefreshState.IDLE
+    last_attempt: float | None = None
+
+
+_csv_cache_lock = threading.Lock()
+_csv_cache_entries: dict[str, _CsvCacheEntry] = {}
+
+
+def _write_csv_atomic(df: pl.DataFrame, path: str) -> None:
+    directory = os.path.dirname(path) or "."
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmp_", suffix=".csv", dir=directory)
+    os.close(fd)
+    try:
+        df.write_csv(tmp_path)
+        os.replace(tmp_path, path)
+    except Exception:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
+        raise
+
+
+def _try_begin_csv_refresh(
+    path: str,
+    df: pl.DataFrame,
+    is_stale: Callable[[pl.DataFrame], bool],
+    required_env_vars: tuple[str, ...],
+    cooldown_seconds: float,
+) -> bool:
+    if any(var not in os.environ for var in required_env_vars):
+        return False
+    if not is_stale(df):
+        return False
+    now = time.monotonic()
+    with _csv_cache_lock:
+        entry = _csv_cache_entries.setdefault(path, _CsvCacheEntry())
+        if entry.state is _CsvRefreshState.REFRESHING:
+            return False
+        if (
+            entry.last_attempt is not None
+            and (now - entry.last_attempt) < cooldown_seconds
+        ):
+            return False
+        entry.state = _CsvRefreshState.REFRESHING
+        entry.last_attempt = now
+        return True
+
+
+def _finish_csv_refresh(path: str) -> None:
+    with _csv_cache_lock:
+        entry = _csv_cache_entries.get(path)
+        if entry is not None:
+            entry.state = _CsvRefreshState.IDLE
+
+
+def _load_or_refresh_csv(
+    path: str,
+    read_csv: Callable[[], pl.DataFrame],
+    is_stale: Callable[[pl.DataFrame], bool],
+    download: Callable[[], pl.DataFrame],
+    *,
+    required_env_vars: tuple[str, ...] = (),
+    cooldown_seconds: float = CSV_REFRESH_COOLDOWN_SECONDS,
+) -> pl.DataFrame:
+    df = read_csv()
+    if not _try_begin_csv_refresh(
+        path, df, is_stale, required_env_vars, cooldown_seconds
+    ):
+        return df
+    try:
+        refreshed = download()
+        _write_csv_atomic(refreshed, path)
+        return refreshed
+    except _REFRESH_ERRORS as exc:
+        logger.warning("Failed to refresh %s; using cached CSV: %s", path, exc)
+        return df
+    finally:
+        _finish_csv_refresh(path)
+
+
+async def _load_or_refresh_csv_async(
+    path: str,
+    read_csv: Callable[[], pl.DataFrame],
+    is_stale: Callable[[pl.DataFrame], bool],
+    download: Callable[[], Awaitable[pl.DataFrame]],
+    *,
+    required_env_vars: tuple[str, ...] = (),
+    cooldown_seconds: float = CSV_REFRESH_COOLDOWN_SECONDS,
+) -> pl.DataFrame:
+    df = read_csv()
+    if not _try_begin_csv_refresh(
+        path, df, is_stale, required_env_vars, cooldown_seconds
+    ):
+        return df
+    try:
+        refreshed = await download()
+        _write_csv_atomic(refreshed, path)
+        return refreshed
+    except _REFRESH_ERRORS as exc:
+        logger.warning("Failed to refresh %s; using cached CSV: %s", path, exc)
+        return df
+    finally:
+        _finish_csv_refresh(path)
+
+
+class _TTLCache[**P, R]:
+    def __init__(self, func: Callable[P, R], ttl_seconds: float) -> None:
+        self._func = func
+        self._ttl_seconds = ttl_seconds
+        self._lock = threading.Lock()
+        self._store: dict[tuple[object, ...], tuple[float, R]] = {}
+
+    def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R:
+        key = (*args, *sorted(kwargs.items()))
+        now = time.monotonic()
+        with self._lock:
+            cached = self._store.get(key)
+            if cached is not None and (now - cached[0]) < self._ttl_seconds:
+                return cached[1]
+        value = self._func(*args, **kwargs)
+        with self._lock:
+            self._store[key] = (time.monotonic(), value)
+        return value
+
+    def cache_clear(self) -> None:
+        with self._lock:
+            self._store.clear()
+
+
+def _ttl_cache[**P, R](
+    ttl_seconds: float,
+) -> Callable[[Callable[P, R]], _TTLCache[P, R]]:
+    def decorator(func: Callable[P, R]) -> _TTLCache[P, R]:
+        return _TTLCache(func, ttl_seconds)
+
+    return decorator
 
 
 def fast_bday_upsample(df: pl.DataFrame) -> pl.DataFrame:
@@ -118,6 +283,7 @@ def get_fred_series(series_id: str):
         },
         impersonate="chrome",
     )
+    res.raise_for_status()
     return (
         pl.read_json(res.content)["observations"]
         .explode()
@@ -157,25 +323,27 @@ def download_fed_funds_rate():
         .sort("date")
         .select("date", pl.coalesce("wsj_ffr", "DFF").alias("ffr"))
     )
-    fed_funds_rate.write_csv("data/fed_funds_rate.csv")
     return fed_funds_rate
 
 
 def load_fed_funds_rate():
-    fed_funds_rate = pl.read_csv(
-        "data/fed_funds_rate.csv", schema_overrides={"date": pl.Date}
+    fed_funds_rate = _load_or_refresh_csv(
+        "data/fed_funds_rate.csv",
+        read_csv=lambda: pl.read_csv(
+            "data/fed_funds_rate.csv", schema_overrides={"date": pl.Date}
+        ),
+        is_stale=lambda df: bool(
+            df.get_column("date")
+            .dt.add_business_days(1, roll="forward")
+            .dt.month_end()
+            .dt.add_business_days(1, roll="backward")
+            .dt.offset_by("1d")
+            .lt(datetime.datetime.now(tz=datetime.UTC).date())
+            .last()
+        ),
+        download=download_fed_funds_rate,
+        required_env_vars=("FRED_API_KEY",),
     )
-    if (
-        fed_funds_rate.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(1, roll="backward")
-        .dt.offset_by("1d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "FRED_API_KEY" in os.environ
-    ):
-        fed_funds_rate = download_fed_funds_rate()
 
     return (
         fed_funds_rate.sort("date")
@@ -208,6 +376,8 @@ async def download_us_treasury_rates_async():
             for duration in durations
         )
         responses = await asyncio.gather(*tasks)
+    for response in responses:
+        response.raise_for_status()
     treasury_rates = pl.concat(
         [
             pl.DataFrame(response.json()["observations"]).select(
@@ -218,28 +388,29 @@ async def download_us_treasury_rates_async():
         ],
         how="align",
     )
-    treasury_rates.write_csv("data/us_treasury.csv")
     return treasury_rates
 
 
 async def load_us_treasury_rates_async():
-    treasury_rates = pl.read_csv(
+    treasury_rates = await _load_or_refresh_csv_async(
         "data/us_treasury.csv",
-        infer_schema_length=11000,
-        schema_overrides={"date": pl.Date},
+        read_csv=lambda: pl.read_csv(
+            "data/us_treasury.csv",
+            infer_schema_length=11000,
+            schema_overrides={"date": pl.Date},
+        ),
+        is_stale=lambda df: bool(
+            df.get_column("date")
+            .dt.add_business_days(1, roll="forward")
+            .dt.month_end()
+            .dt.add_business_days(1, roll="backward")
+            .dt.offset_by("1d")
+            .lt(datetime.datetime.now(tz=datetime.UTC).date())
+            .last()
+        ),
+        download=download_us_treasury_rates_async,
+        required_env_vars=("FRED_API_KEY",),
     )
-
-    if (
-        treasury_rates.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(1, roll="backward")
-        .dt.offset_by("1d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "FRED_API_KEY" in os.environ
-    ):
-        treasury_rates = await download_us_treasury_rates_async()
 
     treasury_rates = treasury_rates.with_columns(
         pl.col("20").fill_null(pl.col("10").add(pl.col("30")).truediv(2)),
@@ -344,6 +515,7 @@ def download_mas_sgd_fx():
         headers={"keyid": os.environ["MAS_EXCHANGE_RATE_API_KEY"]},
         timeout=20,
     )
+    sgd_fx_response.raise_for_status()
 
     sgd_fx = (
         pl.read_json(sgd_fx_response.content)["elements"]
@@ -401,27 +573,29 @@ def download_mas_sgd_fx():
         )
         .sort("date")
     )
-    sgd_fx.write_csv("data/sgd_fx.csv")
     return sgd_fx
 
 
 def load_mas_sgd_fx():
-    sgd_fx = pl.read_csv(
-        "data/sgd_fx.csv", infer_schema_length=3000, schema_overrides={"date": pl.Date}
+    return _load_or_refresh_csv(
+        "data/sgd_fx.csv",
+        read_csv=lambda: pl.read_csv(
+            "data/sgd_fx.csv",
+            infer_schema_length=3000,
+            schema_overrides={"date": pl.Date},
+        ),
+        is_stale=lambda df: bool(
+            df.get_column("date")
+            .dt.add_business_days(1, roll="forward")
+            .dt.month_end()
+            .dt.add_business_days(0, roll="backward")
+            .dt.offset_by("1d")
+            .lt(datetime.datetime.now(tz=datetime.UTC).date())
+            .last()
+        ),
+        download=download_mas_sgd_fx,
+        required_env_vars=("MAS_EXCHANGE_RATE_API_KEY",),
     )
-    if (
-        sgd_fx.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(0, roll="backward")
-        .dt.offset_by("1d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "MAS_EXCHANGE_RATE_API_KEY" in os.environ
-    ):
-        sgd_fx = download_mas_sgd_fx()
-
-    return sgd_fx
 
 
 async def download_fred_usd_fx_async():
@@ -463,6 +637,8 @@ async def download_fred_usd_fx_async():
             for series in series.values()
         )
         responses = await asyncio.gather(*tasks)
+    for response in responses:
+        response.raise_for_status()
     usd_fx = (
         pl.concat(
             [
@@ -481,27 +657,29 @@ async def download_fred_usd_fx_async():
         .select(pl.all().exclude("^1_.*$"))
         .sort("date")
     )
-    usd_fx.write_csv("data/usd_fx.csv")
     return usd_fx
 
 
 async def load_fred_usd_fx_async():
-    usd_fx = pl.read_csv(
-        "data/usd_fx.csv", infer_schema_length=10000, schema_overrides={"date": pl.Date}
+    return await _load_or_refresh_csv_async(
+        "data/usd_fx.csv",
+        read_csv=lambda: pl.read_csv(
+            "data/usd_fx.csv",
+            infer_schema_length=10000,
+            schema_overrides={"date": pl.Date},
+        ),
+        is_stale=lambda df: bool(
+            df.get_column("date")
+            .dt.add_business_days(1, roll="forward")
+            .dt.month_end()
+            .dt.add_business_days(0, roll="backward")
+            .dt.offset_by(pl.format("{}d", pl.lit(9) - pl.col("date").dt.weekday()))
+            .lt(datetime.datetime.now(tz=datetime.UTC).date())
+            .last()
+        ),
+        download=download_fred_usd_fx_async,
+        required_env_vars=("FRED_API_KEY",),
     )
-    if (
-        usd_fx.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(0, roll="backward")
-        .dt.offset_by(pl.format("{}d", pl.lit(9) - pl.col("date").dt.weekday()))
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "FRED_API_KEY" in os.environ
-    ):
-        usd_fx = await download_fred_usd_fx_async()
-
-    return usd_fx
 
 
 def load_fred_usdsgd():
@@ -538,105 +716,115 @@ def load_worldbank_usdsgd():
     ).pipe(pchip_daily_upsample, "usd_sgd")
 
 
-def load_usdsgd():
-    usdsgd = pl.read_csv(
-        "data/usdsgd.csv", schema={"date": pl.Date, "usdsgd": pl.Float64}
+def download_usdsgd():
+    world_bank_usdsgd = load_worldbank_usdsgd().rename({"usd_sgd": "usd_sgd_wb"})
+    fred_usdsgd = load_fred_usdsgd().rename({"usd_sgd": "usd_sgd_fred"})
+    mas_usdsgd = (
+        load_mas_sgd_fx().select(["date", "USD"]).rename({"USD": "usd_sgd_mas"})
     )
-    if (
-        usdsgd.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(0, roll="backward")
-        .dt.offset_by("1d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "FRED_API_KEY" in os.environ
-        and "MAS_EXCHANGE_RATE_API_KEY" in os.environ
-    ):
-        world_bank_usdsgd = load_worldbank_usdsgd().rename({"usd_sgd": "usd_sgd_wb"})
-        fred_usdsgd = load_fred_usdsgd().rename({"usd_sgd": "usd_sgd_fred"})
-        mas_usdsgd = (
-            load_mas_sgd_fx().select(["date", "USD"]).rename({"USD": "usd_sgd_mas"})
+    return pl.concat([mas_usdsgd, fred_usdsgd, world_bank_usdsgd], how="align").select(
+        pl.col("date"),
+        pl.col("usd_sgd_mas")
+        .fill_null(pl.col("usd_sgd_fred"))
+        .fill_null(pl.col("usd_sgd_wb"))
+        .alias("usdsgd"),
+    )
+
+
+def load_usdsgd():
+    return _load_or_refresh_csv(
+        "data/usdsgd.csv",
+        read_csv=lambda: pl.read_csv(
+            "data/usdsgd.csv", schema={"date": pl.Date, "usdsgd": pl.Float64}
+        ),
+        is_stale=lambda df: bool(
+            df.get_column("date")
+            .dt.add_business_days(1, roll="forward")
+            .dt.month_end()
+            .dt.add_business_days(0, roll="backward")
+            .dt.offset_by("1d")
+            .lt(datetime.datetime.now(tz=datetime.UTC).date())
+            .last()
+        ),
+        download=download_usdsgd,
+        required_env_vars=("FRED_API_KEY", "MAS_EXCHANGE_RATE_API_KEY"),
+    )
+
+
+def download_mas_swap_points():
+    res = requests.get(
+        "https://www.mas.gov.sg/api/v1/MAS/chart/rev/swappoint",
+        impersonate="firefox",
+    )
+    res.raise_for_status()
+    return (
+        pl.DataFrame(
+            res.json()["elements"],
+            ["dy", "month1", "month3", "month6"],
         )
-        usdsgd = pl.concat(
-            [mas_usdsgd, fred_usdsgd, world_bank_usdsgd], how="align"
-        ).select(
-            pl.col("date"),
-            pl.col("usd_sgd_mas")
-            .fill_null(pl.col("usd_sgd_fred"))
-            .fill_null(pl.col("usd_sgd_wb"))
-            .alias("usdsgd"),
+        .select(
+            pl.col("dy").str.to_date().alias("date"),
+            pl.all().exclude("dy"),
         )
-        usdsgd.write_csv("data/usdsgd.csv")
-    return usdsgd
+        .reverse()
+    )
 
 
 def load_mas_swap_points():
-    df = pl.read_csv("data/sgd_swap_points.csv", schema_overrides={"date": pl.Date})
-    if (
-        df.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(0, roll="backward")
-        .dt.offset_by(pl.format("{}d", pl.lit(8) - pl.col("date").dt.weekday()))
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-    ):
-        try:
-            res = requests.get(
-                "https://www.mas.gov.sg/api/v1/MAS/chart/rev/swappoint",
-                impersonate="firefox",
-            )
-            res.raise_for_status()
-            df = (
-                pl.DataFrame(
-                    res.json()["elements"],
-                    ["dy", "month1", "month3", "month6"],
-                )
-                .select(
-                    pl.col("dy").str.to_date().alias("date"),
-                    pl.all().exclude("dy"),
-                )
-                .reverse()
-            )
-            df.write_csv("data/sgd_swap_points.csv")
-        except requests.errors.RequestsError as e:
-            print(f"Failed to fetch data: {e}")
-    return df
+    return _load_or_refresh_csv(
+        "data/sgd_swap_points.csv",
+        read_csv=lambda: pl.read_csv(
+            "data/sgd_swap_points.csv", schema_overrides={"date": pl.Date}
+        ),
+        is_stale=lambda df: bool(
+            df.get_column("date")
+            .dt.add_business_days(1, roll="forward")
+            .dt.month_end()
+            .dt.add_business_days(0, roll="backward")
+            .dt.offset_by(pl.format("{}d", pl.lit(8) - pl.col("date").dt.weekday()))
+            .lt(datetime.datetime.now(tz=datetime.UTC).date())
+            .last()
+        ),
+        download=download_mas_swap_points,
+    )
+
+
+def download_sgd_neer():
+    res = requests.get(
+        "https://www.mas.gov.sg/api/v1/MAS/chart/rev/sneer",
+        impersonate="firefox",
+    )
+    res.raise_for_status()
+    return (
+        pl.DataFrame(
+            res.json()["elements"],
+            ["date", "value"],
+        )
+        .select(
+            pl.col("date").str.to_date(),
+            pl.col("value").cast(pl.Float64).alias("sgd_neer"),
+        )
+        .reverse()
+    )
 
 
 def load_sgd_neer():
-    df = pl.read_csv("data/sgd_neer.csv", schema_overrides={"date": pl.Date})
-    if (
-        df.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(0, roll="backward")
-        .dt.offset_by(pl.format("{}d", pl.lit(12) - pl.col("date").dt.weekday()))
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-    ):
-        try:
-            res = requests.get(
-                "https://www.mas.gov.sg/api/v1/MAS/chart/rev/sneer",
-                impersonate="firefox",
-            )
-            res.raise_for_status()
-            df = (
-                pl.DataFrame(
-                    res.json()["elements"],
-                    ["date", "value"],
-                )
-                .select(
-                    pl.col("date").str.to_date(),
-                    pl.col("value").cast(pl.Float64).alias("sgd_neer"),
-                )
-                .reverse()
-            )
-            df.write_csv("data/sgd_neer.csv")
-        except requests.errors.RequestsError as e:
-            print(f"Failed to fetch data: {e}")
-    return df
+    return _load_or_refresh_csv(
+        "data/sgd_neer.csv",
+        read_csv=lambda: pl.read_csv(
+            "data/sgd_neer.csv", schema_overrides={"date": pl.Date}
+        ),
+        is_stale=lambda df: bool(
+            df.get_column("date")
+            .dt.add_business_days(1, roll="forward")
+            .dt.month_end()
+            .dt.add_business_days(0, roll="backward")
+            .dt.offset_by(pl.format("{}d", pl.lit(12) - pl.col("date").dt.weekday()))
+            .lt(datetime.datetime.now(tz=datetime.UTC).date())
+            .last()
+        ),
+        download=download_sgd_neer,
+    )
 
 
 def download_sgd_interest_rates():
@@ -646,6 +834,7 @@ def download_sgd_interest_rates():
         headers={"keyid": os.environ["MAS_INTEREST_RATE_API_KEY"]},
         timeout=20,
     )
+    sgd_interest_rates_response.raise_for_status()
 
     df = (
         pl.read_json(
@@ -674,7 +863,6 @@ def download_sgd_interest_rates():
         )
         .sort("date")
     )
-    df.write_csv("data/sgd_interest_rates.csv")
     return df
 
 
@@ -686,24 +874,27 @@ def load_sgd_interest_rates():
         .fill_null(strategy="forward")
         .select("date", pl.col("rate"))
     )
-    mas_sgd_interest_rates = pl.read_csv(
+    mas_sgd_interest_rates = _load_or_refresh_csv(
         "data/sgd_interest_rates.csv",
-        schema={
-            "date": pl.Date,
-            "interbank_overnight": pl.Decimal(4, 2),
-            "sora": pl.Decimal(6, 4),
-        },
+        read_csv=lambda: pl.read_csv(
+            "data/sgd_interest_rates.csv",
+            schema={
+                "date": pl.Date,
+                "interbank_overnight": pl.Decimal(4, 2),
+                "sora": pl.Decimal(6, 4),
+            },
+        ),
+        is_stale=lambda df: bool(
+            df.get_column("date")
+            .dt.add_business_days(1, roll="forward")
+            .dt.month_end()
+            .dt.add_business_days(1, roll="backward")
+            .lt(datetime.datetime.now(tz=datetime.UTC).date())
+            .last()
+        ),
+        download=download_sgd_interest_rates,
+        required_env_vars=("MAS_INTEREST_RATE_API_KEY",),
     )
-    if (
-        mas_sgd_interest_rates.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(1, roll="backward")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "MAS_INTEREST_RATE_API_KEY" in os.environ
-    ):
-        mas_sgd_interest_rates = download_sgd_interest_rates()
 
     interbank_rates = (
         mas_sgd_interest_rates.sort("date")
@@ -837,6 +1028,7 @@ def download_sg_cpi():
         impersonate="firefox",
         timeout=20,
     )
+    sg_cpi_response.raise_for_status()
     sg_cpi = (
         pl.read_json(sg_cpi_response.content)["Data"]
         .struct.unnest()["row"]
@@ -853,43 +1045,51 @@ def download_sg_cpi():
             pl.col("value").cast(pl.Float64).alias("cpi"),
         )
     )
-    sg_cpi.write_csv("data/sg_cpi.csv")
     return sg_cpi
 
 
 def load_sg_cpi():
-    sg_cpi = pl.read_csv("data/sg_cpi.csv", schema={"date": pl.Date, "cpi": pl.Float64})
-    if (
-        sg_cpi.get_column("date")
-        .dt.offset_by("1mo")
-        .dt.month_end()
-        .dt.offset_by("23d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-    ):
-        try:
-            sg_cpi = download_sg_cpi()
-        except JSONDecodeError:
-            return sg_cpi
-    return sg_cpi
+    return _load_or_refresh_csv(
+        "data/sg_cpi.csv",
+        read_csv=lambda: pl.read_csv(
+            "data/sg_cpi.csv", schema={"date": pl.Date, "cpi": pl.Float64}
+        ),
+        is_stale=lambda df: bool(
+            df.get_column("date")
+            .dt.offset_by("1mo")
+            .dt.month_end()
+            .dt.offset_by("23d")
+            .lt(datetime.datetime.now(tz=datetime.UTC).date())
+            .last()
+        ),
+        download=download_sg_cpi,
+    )
+
+
+def download_us_cpi():
+    return get_fred_series("CPIAUCNS").select(
+        pl.col("date").dt.month_end().dt.add_business_days(0, roll="backward"),
+        pl.col("CPIAUCNS").alias("cpi"),
+    )
 
 
 def load_us_cpi():
-    us_cpi = pl.read_csv("data/us_cpi.csv", schema={"date": pl.Date, "cpi": pl.Float64})
-    if (
-        us_cpi.get_column("date")
-        .dt.offset_by("1mo")
-        .dt.month_end()
-        .dt.offset_by("15d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "FRED_API_KEY" in os.environ
-    ):
-        us_cpi = get_fred_series("CPIAUCNS").select(
-            pl.col("date").dt.month_end().dt.add_business_days(0, roll="backward"),
-            pl.col("CPIAUCNS").alias("cpi"),
-        )
-        us_cpi.write_csv("data/us_cpi.csv")
+    us_cpi = _load_or_refresh_csv(
+        "data/us_cpi.csv",
+        read_csv=lambda: pl.read_csv(
+            "data/us_cpi.csv", schema={"date": pl.Date, "cpi": pl.Float64}
+        ),
+        is_stale=lambda df: bool(
+            df.get_column("date")
+            .dt.offset_by("1mo")
+            .dt.month_end()
+            .dt.offset_by("15d")
+            .lt(datetime.datetime.now(tz=datetime.UTC).date())
+            .last()
+        ),
+        download=download_us_cpi,
+        required_env_vars=("FRED_API_KEY",),
+    )
     return us_cpi.interpolate()
 
 
@@ -992,7 +1192,7 @@ def get_ft_symbol_info(symbol: str) -> FtSymbolInfo | None:
         return info
 
 
-@lru_cache
+@_ttl_cache(MARKET_DATA_CACHE_TTL_SECONDS)
 def download_ft_data(symbol: str, issue_type: str, inception_date: str) -> pl.DataFrame:
     with requests.Session(timeout=120) as session:
         if issue_type == "OF":
@@ -1076,7 +1276,7 @@ def validate_yf_ticker(
     return (validated_ticker, currency)
 
 
-@lru_cache
+@_ttl_cache(MARKET_DATA_CACHE_TTL_SECONDS)
 def download_yf_data(ticker_str: str) -> pl.DataFrame:
     ticker = yf.Ticker(ticker_str)
     df = (
