@@ -221,23 +221,27 @@ window.dash_clientside = Object.assign({}, window.dash_clientside, {
             },
     },
     update_values: {
-        portfolioWeightsSum:
+        updatePortfolioDraftState:
             /**
-             * Calculates the sum of portfolio weights.
+             * Calculates the exact sum of portfolio weights (in basis points) and
+             * whether the draft is ready to be committed as a portfolio.
              *
              * @param {Array} allocationStrings Array of JSON-encoded allocation strings.
-             * @returns {string} Display string with sum of weights.
+             * @returns {Array} [weightSumLabel, isAddPortfolioDisabled]
              */
             function (allocationStrings) {
                 if (!allocationStrings || allocationStrings.length === 0) {
-                    return "Sum of Weights: ";
+                    return ["Sum of Weights: ", true];
                 }
-                var total = 0;
+                var totalBasisPoints = 0;
                 for (var i = 0; i < allocationStrings.length; i++) {
                     var allocation = JSON.parse(allocationStrings[i]);
-                    total += allocation["weight"];
+                    totalBasisPoints += Math.round(allocation["weight"] * 100);
                 }
-                return "Sum of Weights: " + total + "%";
+                return [
+                    "Sum of Weights: " + totalBasisPoints / 100 + "%",
+                    totalBasisPoints !== 10000,
+                ];
             },
     },
     disabled: {
