@@ -1187,21 +1187,46 @@ class ClickData(TypedDict):
     points: list[Point]
 
 
+def resolve_backtest_point_selection(
+    *,
+    triggered_by_click: bool,
+    click_data: ClickData | None,
+    index_by_start_date: bool,
+    metric_label: str,
+) -> tuple[str | None, str, bool]:
+    if not triggered_by_click or not click_data or not click_data.get("points"):
+        return None, f"Click a data point to view {metric_label.lower()}", True
+
+    clicked_date = datetime.fromisoformat(click_data["points"][0]["x"])
+    date_str = clicked_date.strftime("%b %Y")
+    date_qualifier = "from" if index_by_start_date else "ending"
+    return (
+        clicked_date.isoformat(),
+        f"View {metric_label} {date_qualifier} {date_str}",
+        False,
+    )
+
+
 @callback(
     Output("backtest-accumulation-strategy-clicked-date-store", "data"),
     Output("backtest-accumulation-strategy-show-details-button", "children"),
     Output("backtest-accumulation-strategy-show-details-button", "disabled"),
     Input("backtest-accumulation-strategy-graph", "clickData"),
     Input("backtest-accumulation-strategies", "value"),
+    Input("backtest-accumulation-index-by-start-date", "value"),
     prevent_initial_call=True,
 )
-def handle_backtest_accumulation_strategy_graph_interaction(click_data: ClickData, _):
-    if ctx.triggered_id == "backtest-accumulation-strategies":
-        return None, "Click a data point to view portfolio growth", True
-
-    clicked_date = datetime.fromisoformat(click_data["points"][0]["x"])
-    date_str = clicked_date.strftime("%b %Y")
-    return clicked_date.isoformat(), f"View Portfolio Growth for {date_str}", False
+def handle_backtest_accumulation_strategy_graph_interaction(
+    click_data: ClickData | None,
+    _,
+    index_by_start_date: bool,
+):
+    return resolve_backtest_point_selection(
+        triggered_by_click=ctx.triggered_id == "backtest-accumulation-strategy-graph",
+        click_data=click_data,
+        index_by_start_date=index_by_start_date,
+        metric_label="Portfolio Growth",
+    )
 
 
 @callback(
@@ -1322,15 +1347,20 @@ def update_backtest_withdrawal_strategy_graph(
     Output("backtest-withdrawal-strategy-show-details-button", "disabled"),
     Input("backtest-withdrawal-strategy-graph", "clickData"),
     Input("backtest-withdrawal-strategies", "value"),
+    Input("backtest-withdrawal-index-by-start-date", "value"),
     prevent_initial_call=True,
 )
-def handle_backtest_withdrawal_strategy_graph_interaction(click_data: ClickData, _):
-    if ctx.triggered_id == "backtest-withdrawal-strategies":
-        return None, "Click a data point to view portfolio value", True
-
-    clicked_date = datetime.fromisoformat(click_data["points"][0]["x"])
-    date_str = clicked_date.strftime("%b %Y")
-    return clicked_date.isoformat(), f"View Portfolio Value for {date_str}", False
+def handle_backtest_withdrawal_strategy_graph_interaction(
+    click_data: ClickData | None,
+    _,
+    index_by_start_date: bool,
+):
+    return resolve_backtest_point_selection(
+        triggered_by_click=ctx.triggered_id == "backtest-withdrawal-strategy-graph",
+        click_data=click_data,
+        index_by_start_date=index_by_start_date,
+        metric_label="Portfolio Value",
+    )
 
 
 @callback(
