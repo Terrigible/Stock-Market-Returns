@@ -1,11 +1,11 @@
 import math
+from enum import StrEnum
 from functools import cached_property
 from typing import Annotated, Literal, NotRequired, TypedDict
 
 import numpy as np
 import plotly.graph_objects as go
 import polars as pl
-from dash import ctx
 from pydantic import BaseModel, ConfigDict, Field, Json, TypeAdapter, computed_field
 
 from funcs.loaders_pl import add_bmonth_end
@@ -21,17 +21,18 @@ from models import (
 from schemas import Holding
 
 
-class XAxis(TypedDict):
-    range: list[str]
+class GraphUpdateTrigger(StrEnum):
+    RELAYOUT = "relayout"
+    HOLDINGS = "holdings"
+    Y_VAR = "y_var"
+    OTHER = "other"
 
 
-class YAxis(TypedDict):
-    range: list[float]
-
-
-class PrevLayout(TypedDict):
-    xaxis: XAxis
-    yaxis: YAxis
+class PriceViewState(TypedDict):
+    x_range: list[str]
+    y_range: list[float]
+    log_scale: bool
+    percent_scale: bool
 
 
 RelayoutData = TypedDict(
@@ -139,10 +140,11 @@ def update_price_graph(
     log_scale: bool,
     percent_scale: bool,
     auto_scale: bool,
+    trigger: GraphUpdateTrigger,
     relayout_data: RelayoutData,
-    prev_layout: PrevLayout | None,
+    view_state: PriceViewState | None,
     layout: go.Layout,
-):
+) -> tuple[list[go.Scatter], go.Layout, PriceViewState]:
     layout.update(
         title="Price",
         yaxis_tickformat="5~g",
@@ -154,15 +156,20 @@ def update_price_graph(
     start_date = str(df["date"].min())
     end_date = str(df["date"].max())
 
-    if (
-        prev_layout
-        and "xaxis.autorange" not in relayout_data
-        and ctx.triggered_id not in ["y-var-selection", "portfolio-y-var-selection"]
-    ):
-        start_date = relayout_data.get(
-            "xaxis.range[0]", prev_layout["xaxis"]["range"][0]
+    should_keep_x = (
+        view_state is not None
+        and trigger != GraphUpdateTrigger.Y_VAR
+        and not (
+            trigger == GraphUpdateTrigger.RELAYOUT
+            and "xaxis.autorange" in relayout_data
         )
-        end_date = relayout_data.get("xaxis.range[1]", prev_layout["xaxis"]["range"][1])
+    )
+    if should_keep_x and view_state is not None:
+        if trigger == GraphUpdateTrigger.RELAYOUT:
+            start_date = relayout_data.get("xaxis.range[0]", view_state["x_range"][0])
+            end_date = relayout_data.get("xaxis.range[1]", view_state["x_range"][1])
+        else:
+            start_date, end_date = view_state["x_range"]
 
     layout.update(xaxis_range=[start_date, end_date])
 
@@ -217,65 +224,83 @@ def update_price_graph(
         for column in df.drop("date").columns
     ]
 
-    if (
+    same_axis_context = (
+        view_state is not None
+        and view_state["log_scale"] == log_scale
+        and view_state["percent_scale"] == percent_scale
+    )
+    should_autoscale_y = (
         auto_scale
-        or not prev_layout
-        or "yaxis.autorange" in relayout_data
-        or ctx.triggered_id
-        not in [
-            "selected-securities",
-            "portfolios",
-            "graph",
-            "portfolio-graph",
-        ]
-    ):
+        or not same_axis_context
+        or trigger not in (GraphUpdateTrigger.HOLDINGS, GraphUpdateTrigger.RELAYOUT)
+        or (
+            trigger == GraphUpdateTrigger.RELAYOUT
+            and "yaxis.autorange" in relayout_data
+        )
+    )
+
+    if should_autoscale_y or view_state is None:
         yaxis_range = _autoscale_y_range(df, start_date, end_date, log_scale)
-        layout.update(yaxis_range=yaxis_range)
-
-        return data, layout
-
-    yaxis_min = relayout_data.get("yaxis.range[0]", prev_layout["yaxis"]["range"][0])
-    yaxis_max = relayout_data.get("yaxis.range[1]", prev_layout["yaxis"]["range"][1])
-
-    if not percent_scale:
-        layout.update(yaxis_range=[yaxis_min, yaxis_max])
-        return data, layout
-
-    prev_start_date = pl.lit(prev_layout["xaxis"]["range"][0]).str.to_datetime()
-
-    prev_zoom_df = prev_zoom_df.with_columns(
-        pl.all()
-        .exclude("date")
-        .pipe(
-            lambda col: col.truediv(
-                col.filter(pl.col("date") >= prev_start_date).first(ignore_nulls=True)
-            )
-        )
-        .sub(1)
-    )
-
-    if log_scale:
-        prev_zoom_df = prev_zoom_df.with_columns(
-            pl.all().exclude("date").add(1).log10()
-        )
-
-    scaling_factor = _get_scaling_factor(
-        prev_zoom_df, start_date, end_date, yaxis_min, yaxis_max
-    )
-
-    if not log_scale:
-        yaxis_range = [
-            (yaxis_min + 1) / (scaling_factor + 1) - 1,
-            (yaxis_max + 1) / (scaling_factor + 1) - 1,
-        ]
     else:
-        yaxis_range = [
-            yaxis_min - scaling_factor,
-            yaxis_max - scaling_factor,
-        ]
-    layout.update(yaxis_range=yaxis_range)
+        if trigger == GraphUpdateTrigger.RELAYOUT:
+            yaxis_min = float(
+                relayout_data.get("yaxis.range[0]", view_state["y_range"][0])
+            )
+            yaxis_max = float(
+                relayout_data.get("yaxis.range[1]", view_state["y_range"][1])
+            )
+        else:
+            yaxis_min, yaxis_max = view_state["y_range"]
 
-    return data, layout
+        if not percent_scale or start_date == view_state["x_range"][0]:
+            yaxis_range = [yaxis_min, yaxis_max]
+        else:
+            prev_start_date = pl.lit(view_state["x_range"][0]).str.to_datetime()
+
+            prev_zoom_df = prev_zoom_df.with_columns(
+                pl.all()
+                .exclude("date")
+                .pipe(
+                    lambda col: col.truediv(
+                        col.filter(pl.col("date") >= prev_start_date).first(
+                            ignore_nulls=True
+                        )
+                    )
+                )
+                .sub(1)
+            )
+
+            if log_scale:
+                prev_zoom_df = prev_zoom_df.with_columns(
+                    pl.all().exclude("date").add(1).log10()
+                )
+
+            scaling_factor = _get_scaling_factor(
+                prev_zoom_df, start_date, end_date, yaxis_min, yaxis_max
+            )
+
+            if scaling_factor is None:
+                yaxis_range = _autoscale_y_range(df, start_date, end_date, log_scale)
+            elif not log_scale:
+                yaxis_range = [
+                    (yaxis_min + 1) / (scaling_factor + 1) - 1,
+                    (yaxis_max + 1) / (scaling_factor + 1) - 1,
+                ]
+            else:
+                yaxis_range = [
+                    yaxis_min - scaling_factor,
+                    yaxis_max - scaling_factor,
+                ]
+
+    layout.update(yaxis_range=yaxis_range)
+    next_view_state: PriceViewState = {
+        "x_range": [start_date, end_date],
+        "y_range": yaxis_range,
+        "log_scale": log_scale,
+        "percent_scale": percent_scale,
+    }
+
+    return data, layout, next_view_state
 
 
 def update_drawdown_graph(
@@ -612,10 +637,11 @@ class PriceGraphParams(BaseGraphParam[Literal[YVar.PRICE]]):
     log_scale: bool
     percent_scale: bool
     auto_scale: bool
+    trigger: GraphUpdateTrigger
     relayout_data: RelayoutData
-    prev_layout: PrevLayout | None
+    view_state: PriceViewState | None
 
-    def update_graph(self) -> tuple[list[go.Scatter], go.Layout]:
+    def update_graph(self) -> tuple[list[go.Scatter], go.Layout, PriceViewState]:
         return update_price_graph(
             self.df,
             self.trace_colourmap,
@@ -623,17 +649,19 @@ class PriceGraphParams(BaseGraphParam[Literal[YVar.PRICE]]):
             self.log_scale,
             self.percent_scale,
             self.auto_scale,
+            self.trigger,
             self.relayout_data,
-            self.prev_layout,
+            self.view_state,
             self.layout,
         )
 
 
 class DrawdownGraphParams(BaseGraphParam[Literal[YVar.DRAWDOWN]]):
-    def update_graph(self) -> tuple[list[go.Scatter], go.Layout]:
-        return update_drawdown_graph(
+    def update_graph(self) -> tuple[list[go.Scatter], go.Layout, None]:
+        data, layout = update_drawdown_graph(
             self.df, self.trace_colourmap, self.trace_options, self.layout
         )
+        return data, layout, None
 
 
 class RollingReturnsGraphParams(BaseGraphParam[Literal[YVar.ROLLING_RETURNS]]):
@@ -646,8 +674,8 @@ class RollingReturnsGraphParams(BaseGraphParam[Literal[YVar.ROLLING_RETURNS]]):
 
     def update_graph(
         self,
-    ) -> tuple[list[go.Scatter] | list[go.Histogram] | list[go.Box], go.Layout]:
-        return update_rolling_returns_graph(
+    ) -> tuple[list[go.Scatter] | list[go.Histogram] | list[go.Box], go.Layout, None]:
+        data, layout = update_rolling_returns_graph(
             self.df,
             self.trace_colourmap,
             self.trace_options,
@@ -659,6 +687,7 @@ class RollingReturnsGraphParams(BaseGraphParam[Literal[YVar.ROLLING_RETURNS]]):
             self.rolling_returns_distribution_chart_type,
             self.layout,
         )
+        return data, layout, None
 
 
 class CalendarReturnsGraphParams(BaseGraphParam[Literal[YVar.CALENDAR_RETURNS]]):
@@ -667,8 +696,8 @@ class CalendarReturnsGraphParams(BaseGraphParam[Literal[YVar.CALENDAR_RETURNS]])
 
     def update_graph(
         self,
-    ) -> tuple[list[go.Bar], go.Layout]:
-        return update_calendar_returns_graph(
+    ) -> tuple[list[go.Bar], go.Layout, None]:
+        data, layout = update_calendar_returns_graph(
             self.df,
             self.trace_colourmap,
             self.trace_options,
@@ -676,6 +705,7 @@ class CalendarReturnsGraphParams(BaseGraphParam[Literal[YVar.CALENDAR_RETURNS]])
             self.baseline_trace,
             self.layout,
         )
+        return data, layout, None
 
 
 type GraphParams = Annotated[

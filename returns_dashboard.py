@@ -76,7 +76,12 @@ from schemas import (
     WithdrawalBootstrapStrategy,
     YfSecurity,
 )
-from update_graph import GraphParams, PrevLayout, RelayoutData
+from update_graph import (
+    GraphParams,
+    GraphUpdateTrigger,
+    PriceViewState,
+    RelayoutData,
+)
 
 app = Dash(
     serve_locally=False,
@@ -472,13 +477,20 @@ clientside_callback(
 )
 
 
-clientside_callback(
-    ClientsideFunction(namespace="state", function_name="updateLastLayoutStore"),
-    Output("graph-last-layout-state-store", "data"),
-    Input("graph", "figure"),
-    State("y-var-selection", "value"),
-    prevent_initial_call=True,
-)
+def resolve_graph_update_trigger(
+    triggered_id: str | None,
+    *,
+    graph_id: str,
+    holdings_id: str,
+    y_var_id: str,
+) -> GraphUpdateTrigger:
+    if triggered_id == graph_id:
+        return GraphUpdateTrigger.RELAYOUT
+    if triggered_id == holdings_id:
+        return GraphUpdateTrigger.HOLDINGS
+    if triggered_id == y_var_id:
+        return GraphUpdateTrigger.Y_VAR
+    return GraphUpdateTrigger.OTHER
 
 
 def update_holding_graph(
@@ -497,11 +509,14 @@ def update_holding_graph(
     rolling_returns_presentation: RollingReturnsPresentation,
     rolling_returns_distribution_chart_type: DistributionChartType,
     relayout_data: RelayoutData | None,
-    prev_layout: PrevLayout | None,
+    view_state: PriceViewState | None,
     interval: Interval,
+    trigger: GraphUpdateTrigger,
 ):
     if not selected_holdings_strs:
-        return no_update
+        return no_update, no_update
+    if y_var != YVar.PRICE and trigger == GraphUpdateTrigger.RELAYOUT:
+        return no_update, (None if view_state is not None else no_update)
     securities_colourmap = dict(
         zip(
             selected_holdings_options.keys(),
@@ -529,6 +544,7 @@ def update_holding_graph(
         + y_var
         + str(log_scale)
         + str(percent_scale)
+        + str(auto_scale)
         + return_duration
         + return_interval
         + return_annualisation
@@ -554,18 +570,20 @@ def update_holding_graph(
             "baseline_trace": baseline_trace,
             "rolling_returns_presentation": rolling_returns_presentation,
             "rolling_returns_distribution_chart_type": rolling_returns_distribution_chart_type,
+            "trigger": trigger,
             "relayout_data": relayout_data,
             "uirevision": uirevision,
-            "prev_layout": prev_layout,
+            "view_state": view_state,
         }
     )
 
-    data, layout = graph_params.update_graph()
-    return {"data": data, "layout": layout}
+    data, layout, next_view_state = graph_params.update_graph()
+    return {"data": data, "layout": layout}, next_view_state
 
 
 @callback(
     Output("graph", "figure"),
+    Output("graph-last-layout-state-store", "data"),
     Input("selected-securities", "value"),
     Input("selected-securities", "options"),
     Input("currency-selection", "value"),
@@ -601,10 +619,16 @@ def update_security_graph(
     rolling_returns_presentation: RollingReturnsPresentation,
     rolling_returns_distribution_chart_type: DistributionChartType,
     relayout_data: RelayoutData | None,
-    prev_layout: PrevLayout | None,
+    view_state: PriceViewState | None,
     interval: Interval,
 ):
     interval = Interval.MONTHLY if y_var == YVar.CALENDAR_RETURNS else interval
+    trigger = resolve_graph_update_trigger(
+        ctx.triggered_id,
+        graph_id="graph",
+        holdings_id="selected-securities",
+        y_var_id="y-var-selection",
+    )
     return update_holding_graph(
         selected_securities_strs,
         selected_securities_options,
@@ -621,8 +645,9 @@ def update_security_graph(
         rolling_returns_presentation,
         rolling_returns_distribution_chart_type,
         relayout_data,
-        prev_layout,
+        view_state,
         interval,
+        trigger,
     )
 
 
@@ -763,17 +788,9 @@ clientside_callback(
 )
 
 
-clientside_callback(
-    ClientsideFunction(namespace="state", function_name="updateLastLayoutStore"),
-    Output("portfolio-graph-last-layout-state-store", "data"),
-    Input("portfolio-graph", "figure"),
-    State("portfolio-y-var-selection", "value"),
-    prevent_initial_call=True,
-)
-
-
 @callback(
     Output("portfolio-graph", "figure"),
+    Output("portfolio-graph-last-layout-state-store", "data"),
     Input("portfolios", "value"),
     State("portfolios", "options"),
     Input("portfolio-currency-selection", "value"),
@@ -808,9 +825,15 @@ def update_portfolio_graph(
     rolling_returns_presentation: RollingReturnsPresentation,
     rolling_returns_distribution_chart_type: DistributionChartType,
     relayout_data: RelayoutData | None,
-    prev_layout: PrevLayout | None,
+    view_state: PriceViewState | None,
 ):
     interval = Interval.MONTHLY
+    trigger = resolve_graph_update_trigger(
+        ctx.triggered_id,
+        graph_id="portfolio-graph",
+        holdings_id="portfolios",
+        y_var_id="portfolio-y-var-selection",
+    )
     return update_holding_graph(
         portfolio_strs,
         portfolio_options,
@@ -827,8 +850,9 @@ def update_portfolio_graph(
         rolling_returns_presentation,
         rolling_returns_distribution_chart_type,
         relayout_data,
-        prev_layout,
+        view_state,
         interval,
+        trigger,
     )
 
 
