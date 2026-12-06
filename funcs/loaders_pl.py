@@ -953,7 +953,7 @@ def _get_ft_error_reason(response: requests.Response) -> str | None:
     return None
 
 
-def _ft_api_get(
+def ft_api_get(
     session: requests.Session,
     url: str,
     params: dict[str, str | int],
@@ -967,7 +967,7 @@ def _ft_api_get(
 
 def get_ft_symbol_info(symbol: str) -> FtSymbolInfo | None:
     with requests.Session() as session:
-        details_response = _ft_api_get(
+        details_response = ft_api_get(
             session,
             "https://markets.ft.com/research/webservices/securities/v1/details",
             {"symbols": symbol},
@@ -975,7 +975,7 @@ def get_ft_symbol_info(symbol: str) -> FtSymbolInfo | None:
         if _get_ft_error_reason(details_response) == "InvalidParameter":
             return None
         details_response.raise_for_status()
-        response = _ft_api_get(
+        response = ft_api_get(
             session,
             "https://markets.ft.com/research/webservices/securities/v1/historical-series-quotes",
             {"symbols": symbol, "dayCount": 7},
@@ -1026,7 +1026,7 @@ def download_ft_data(symbol: str, issue_type: str, inception_date: str) -> pl.Da
         day_count = (
             datetime.datetime.now(tz=datetime.UTC).date() - start_date.date()
         ).days
-        response = _ft_api_get(
+        response = ft_api_get(
             session,
             "https://markets.ft.com/research/webservices/securities/v1/historical-series-quotes",
             {"symbols": symbol, "dayCount": day_count},
