@@ -511,7 +511,11 @@ app_layout = html.Div(
                                     id="portfolio-weights-sum",
                                 ),
                                 html.P(),
-                                dbc.Button("Add Portfolio", id="add-portfolio-button"),
+                                dbc.Button(
+                                    "Add Portfolio",
+                                    id="add-portfolio-button",
+                                    disabled=True,
+                                ),
                                 html.P(),
                                 html.Div(
                                     [

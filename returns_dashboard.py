@@ -644,13 +644,12 @@ clientside_callback(
     Input("portfolio-allocations", "value"),
     State("portfolio-security-selection", "value"),
     State("security-weight", "value"),
-    allow_duplicate=True,
     prevent_initial_call=True,
 )
 def add_allocation(
     _,
     portfolio_allocation_strs: list[str],
-    security_str: str,
+    security_str: str | None,
     weight: float | None,
 ):
     set_props("security-weight", {"required": False})
@@ -662,15 +661,17 @@ def add_allocation(
     if ctx.triggered_id == "portfolio-allocations":
         return portfolio.to_plotly_options()
 
+    if not security_str:
+        return no_update, no_update
     if weight is None:
         set_props("security-weight", {"required": True})
-        return no_update
+        return no_update, no_update
     new_allocation = Allocation(
         security=TypeAdapter(Security).validate_json(security_str),
         weight=Decimal(weight),
     )
     if new_allocation in portfolio.allocations:
-        return no_update
+        return no_update, no_update
     portfolio.add_allocation(new_allocation=new_allocation)
     return portfolio.to_plotly_options()
 
@@ -678,11 +679,11 @@ def add_allocation(
 clientside_callback(
     ClientsideFunction(
         namespace="update_values",
-        function_name="portfolioWeightsSum",
+        function_name="updatePortfolioDraftState",
     ),
     Output("portfolio-weights-sum", "children"),
+    Output("add-portfolio-button", "disabled"),
     Input("portfolio-allocations", "value"),
-    prevent_initial_call=True,
 )
 
 
@@ -704,17 +705,20 @@ def add_portfolio(
     portfolio_allocation_strs: list[str],
 ):
     if not portfolio_allocation_strs:
-        return no_update
+        set_props("toast-store", {"data": "Portfolio weights must sum to 100%"})
+        return no_update, no_update, no_update, no_update
     portfolio = Portfolio(
         allocations=TypeAdapter(list[Json[Allocation]]).validate_python(
             portfolio_allocation_strs
         )
     )
-    if sum([allocation.weight for allocation in portfolio.allocations]) != Decimal(100):
-        return no_update
+    if sum(allocation.weight for allocation in portfolio.allocations) != Decimal(100):
+        set_props("toast-store", {"data": "Portfolio weights must sum to 100%"})
+        return no_update, no_update, no_update, no_update
     portfolio_str = portfolio.model_dump_json(exclude_none=True)
     if portfolio_str in portfolio_strs:
-        return no_update
+        set_props("toast-store", {"data": "This portfolio has already been added"})
+        return no_update, no_update, no_update, no_update
     portfolio_strs.append(portfolio_str)
     portfolio_options.update({portfolio_str: portfolio.label})
     return (portfolio_strs, portfolio_options, [], {})
