@@ -934,44 +934,51 @@ def get_ft_api_key():
     return api_key
 
 
+def _get_ft_error_reason(response: requests.Response) -> str | None:
+    if not (400 <= response.status_code < 500):
+        return None
+    try:
+        payload = response.json()
+    except ValueError:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    error = payload.get("error")
+    if not isinstance(error, dict):
+        return None
+    errors = error.get("errors")
+    if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+        reason = errors[0].get("reason")
+        return reason if isinstance(reason, str) else None
+    return None
+
+
+def ft_api_get(
+    session: requests.Session,
+    url: str,
+    params: dict[str, str | int],
+) -> requests.Response:
+    response = session.get(url, params={"source": get_ft_api_key(), **params})
+    if _get_ft_error_reason(response) == "MissingAPIKey":
+        get_ft_api_key.cache_clear()
+        response = session.get(url, params={"source": get_ft_api_key(), **params})
+    return response
+
+
 def get_ft_symbol_info(symbol: str) -> FtSymbolInfo | None:
-    api_key = get_ft_api_key()
     with requests.Session() as session:
-        details_response = session.get(
+        details_response = ft_api_get(
+            session,
             "https://markets.ft.com/research/webservices/securities/v1/details",
-            params={
-                "source": api_key,
-                "symbols": symbol,
-            },
+            {"symbols": symbol},
         )
-        if (
-            400 <= details_response.status_code < 500
-            and details_response.json()["error"]["errors"][0]["reason"]
-            == "MissingAPIKey"
-        ):
-            get_ft_api_key.cache_clear()
-            api_key = get_ft_api_key()
-            details_response = session.get(
-                "https://markets.ft.com/research/webservices/securities/v1/details",
-                params={
-                    "source": api_key,
-                    "symbols": symbol,
-                },
-            )
-        if (
-            400 <= details_response.status_code < 500
-            and details_response.json()["error"]["errors"][0]["reason"]
-            == "InvalidParameter"
-        ):
+        if _get_ft_error_reason(details_response) == "InvalidParameter":
             return None
         details_response.raise_for_status()
-        response = session.get(
+        response = ft_api_get(
+            session,
             "https://markets.ft.com/research/webservices/securities/v1/historical-series-quotes",
-            params={
-                "source": api_key,
-                "symbols": symbol,
-                "dayCount": 7,
-            },
+            {"symbols": symbol, "dayCount": 7},
         )
         response.raise_for_status()
         if (
@@ -987,7 +994,6 @@ def get_ft_symbol_info(symbol: str) -> FtSymbolInfo | None:
 
 @lru_cache
 def download_ft_data(symbol: str, issue_type: str, inception_date: str) -> pl.DataFrame:
-    api_key = get_ft_api_key()
     with requests.Session(timeout=120) as session:
         if issue_type == "OF":
             historical_tearsheet_response = session.get(
@@ -1017,33 +1023,14 @@ def download_ft_data(symbol: str, issue_type: str, inception_date: str) -> pl.Da
             start_date = datetime.datetime.strptime(
                 inception_date, "%Y-%m-%dT00:00:00"
             ).replace(tzinfo=datetime.UTC)
-        response = session.get(
+        day_count = (
+            datetime.datetime.now(tz=datetime.UTC).date() - start_date.date()
+        ).days
+        response = ft_api_get(
+            session,
             "https://markets.ft.com/research/webservices/securities/v1/historical-series-quotes",
-            params={
-                "source": api_key,
-                "symbols": symbol,
-                "dayCount": (
-                    datetime.datetime.now(tz=datetime.UTC).date() - start_date.date()
-                ).days,
-            },
+            {"symbols": symbol, "dayCount": day_count},
         )
-        if (
-            400 <= response.status_code < 500
-            and response.json()["error"]["errors"][0]["reason"] == "MissingAPIKey"
-        ):
-            get_ft_api_key.cache_clear()
-            api_key = get_ft_api_key()
-            response = session.get(
-                "https://markets.ft.com/research/webservices/securities/v1/historical-series-quotes",
-                params={
-                    "source": api_key,
-                    "symbols": symbol,
-                    "dayCount": (
-                        datetime.datetime.now(tz=datetime.UTC).date()
-                        - start_date.date()
-                    ).days,
-                },
-            )
         response.raise_for_status()
         if (
             response.json()["data"]["items"][0]["historicalSeries"].get(
