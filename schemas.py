@@ -19,6 +19,7 @@ from pydantic import (
 )
 
 from funcs.calcs_numpy import (
+    accumulation_uses_cash_returns,
     calculate_dca_portfolio_value_with_fees_and_interest_vector,
     calculate_withdrawal_portfolio_value_with_fees_vector,
     generate_bootstrap_indices,
@@ -664,6 +665,14 @@ class BaseAccumulationStrategy(BaseStrategy):
         return self.dca_duration + self.coast_duration
 
     @property
+    def needs_cash_returns(self) -> bool:
+        return accumulation_uses_cash_returns(
+            self.monthly_investment,
+            self.dca_duration,
+            self.dca_interval,
+        )
+
+    @property
     def label(self) -> str:
         return (
             f"{self.strategy_portfolio.label} {self.currency}\n"
@@ -683,9 +692,7 @@ class AccumulationBacktestStrategy(BaseAccumulationStrategy):
         df = self.load_strategy_history(
             needs_cpi=self.adjust_monthly_investment_for_inflation
             or self.adjust_portfolio_value_for_inflation,
-            needs_cash=self.monthly_investment > 0
-            and self.dca_duration > 1
-            and self.dca_interval > 1,
+            needs_cash=self.needs_cash_returns,
         )
 
         portfolio_values = (
@@ -729,9 +736,7 @@ class AccumulationBootstrapStrategy(BaseAccumulationStrategy):
             self.load_strategy_history(
                 needs_cpi=self.adjust_monthly_investment_for_inflation
                 or self.adjust_portfolio_value_for_inflation,
-                needs_cash=self.monthly_investment > 0
-                and self.dca_duration > 1
-                and self.dca_interval > 1,
+                needs_cash=self.needs_cash_returns,
             )
             .with_columns(pl.all().exclude("date").pct_change())
             .drop_nulls()
