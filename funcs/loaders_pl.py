@@ -4,7 +4,6 @@ import json
 import os
 import re
 from functools import lru_cache
-from json import JSONDecodeError
 from typing import TypedDict
 
 import polars as pl
@@ -118,6 +117,7 @@ def get_fred_series(series_id: str):
         },
         impersonate="chrome",
     )
+    res.raise_for_status()
     return (
         pl.read_json(res.content)["observations"]
         .explode()
@@ -165,18 +165,6 @@ def load_fed_funds_rate():
     fed_funds_rate = pl.read_csv(
         "data/fed_funds_rate.csv", schema_overrides={"date": pl.Date}
     )
-    if (
-        fed_funds_rate.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(1, roll="backward")
-        .dt.offset_by("1d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "FRED_API_KEY" in os.environ
-    ):
-        fed_funds_rate = download_fed_funds_rate()
-
     return (
         fed_funds_rate.sort("date")
         .upsample("date", every="1d", maintain_order=True)
@@ -208,6 +196,8 @@ async def download_us_treasury_rates_async():
             for duration in durations
         )
         responses = await asyncio.gather(*tasks)
+    for response in responses:
+        response.raise_for_status()
     treasury_rates = pl.concat(
         [
             pl.DataFrame(response.json()["observations"]).select(
@@ -222,24 +212,12 @@ async def download_us_treasury_rates_async():
     return treasury_rates
 
 
-async def load_us_treasury_rates_async():
+def load_us_treasury_rates():
     treasury_rates = pl.read_csv(
         "data/us_treasury.csv",
         infer_schema_length=11000,
         schema_overrides={"date": pl.Date},
     )
-
-    if (
-        treasury_rates.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(1, roll="backward")
-        .dt.offset_by("1d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "FRED_API_KEY" in os.environ
-    ):
-        treasury_rates = await download_us_treasury_rates_async()
 
     treasury_rates = treasury_rates.with_columns(
         pl.col("20").fill_null(pl.col("10").add(pl.col("30")).truediv(2)),
@@ -253,8 +231,8 @@ async def load_us_treasury_rates_async():
     return treasury_rates
 
 
-async def load_us_treasury_returns_async():
-    treasury_rates = await load_us_treasury_rates_async()
+def load_us_treasury_returns():
+    treasury_rates = load_us_treasury_rates()
     treasury_returns = treasury_rates.select("date")
     duration_str_to_duration = {
         "1MO": 1,
@@ -344,6 +322,7 @@ def download_mas_sgd_fx():
         headers={"keyid": os.environ["MAS_EXCHANGE_RATE_API_KEY"]},
         timeout=20,
     )
+    sgd_fx_response.raise_for_status()
 
     sgd_fx = (
         pl.read_json(sgd_fx_response.content)["elements"]
@@ -406,22 +385,9 @@ def download_mas_sgd_fx():
 
 
 def load_mas_sgd_fx():
-    sgd_fx = pl.read_csv(
+    return pl.read_csv(
         "data/sgd_fx.csv", infer_schema_length=3000, schema_overrides={"date": pl.Date}
     )
-    if (
-        sgd_fx.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(0, roll="backward")
-        .dt.offset_by("1d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "MAS_EXCHANGE_RATE_API_KEY" in os.environ
-    ):
-        sgd_fx = download_mas_sgd_fx()
-
-    return sgd_fx
 
 
 async def download_fred_usd_fx_async():
@@ -463,6 +429,8 @@ async def download_fred_usd_fx_async():
             for series in series.values()
         )
         responses = await asyncio.gather(*tasks)
+    for response in responses:
+        response.raise_for_status()
     usd_fx = (
         pl.concat(
             [
@@ -485,26 +453,13 @@ async def download_fred_usd_fx_async():
     return usd_fx
 
 
-async def load_fred_usd_fx_async():
-    usd_fx = pl.read_csv(
+def load_fred_usd_fx():
+    return pl.read_csv(
         "data/usd_fx.csv", infer_schema_length=10000, schema_overrides={"date": pl.Date}
     )
-    if (
-        usd_fx.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(0, roll="backward")
-        .dt.offset_by(pl.format("{}d", pl.lit(9) - pl.col("date").dt.weekday()))
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "FRED_API_KEY" in os.environ
-    ):
-        usd_fx = await download_fred_usd_fx_async()
-
-    return usd_fx
 
 
-def load_fred_usdsgd():
+def download_fred_usdsgd():
     usdsgd = get_fred_series("DEXSIUS").select(
         pl.col("date"), pl.col("DEXSIUS").alias("usd_sgd")
     )
@@ -524,8 +479,9 @@ def read_worldbank_usdsgd() -> pl.DataFrame:
     )
 
 
-def load_worldbank_usdsgd():
-    fred_usdsgd = load_fred_usdsgd()
+def load_worldbank_usdsgd(fred_usdsgd: pl.DataFrame | None = None):
+    if fred_usdsgd is None:
+        fred_usdsgd = download_fred_usdsgd()
     return pl.concat(
         [
             read_worldbank_usdsgd()
@@ -538,105 +494,82 @@ def load_worldbank_usdsgd():
     ).pipe(pchip_daily_upsample, "usd_sgd")
 
 
-def load_usdsgd():
-    usdsgd = pl.read_csv(
-        "data/usdsgd.csv", schema={"date": pl.Date, "usdsgd": pl.Float64}
+def download_usdsgd(mas_sgd_fx: pl.DataFrame | None = None):
+    fred_usdsgd = download_fred_usdsgd()
+    world_bank_usdsgd = load_worldbank_usdsgd(fred_usdsgd).rename(
+        {"usd_sgd": "usd_sgd_wb"}
     )
-    if (
-        usdsgd.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(0, roll="backward")
-        .dt.offset_by("1d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "FRED_API_KEY" in os.environ
-        and "MAS_EXCHANGE_RATE_API_KEY" in os.environ
-    ):
-        world_bank_usdsgd = load_worldbank_usdsgd().rename({"usd_sgd": "usd_sgd_wb"})
-        fred_usdsgd = load_fred_usdsgd().rename({"usd_sgd": "usd_sgd_fred"})
-        mas_usdsgd = (
-            load_mas_sgd_fx().select(["date", "USD"]).rename({"USD": "usd_sgd_mas"})
-        )
-        usdsgd = pl.concat(
-            [mas_usdsgd, fred_usdsgd, world_bank_usdsgd], how="align"
-        ).select(
-            pl.col("date"),
-            pl.col("usd_sgd_mas")
-            .fill_null(pl.col("usd_sgd_fred"))
-            .fill_null(pl.col("usd_sgd_wb"))
-            .alias("usdsgd"),
-        )
-        usdsgd.write_csv("data/usdsgd.csv")
+    fred_usdsgd = fred_usdsgd.rename({"usd_sgd": "usd_sgd_fred"})
+    if mas_sgd_fx is None:
+        mas_sgd_fx = download_mas_sgd_fx()
+    mas_usdsgd = mas_sgd_fx.select(["date", "USD"]).rename({"USD": "usd_sgd_mas"})
+    usdsgd = pl.concat(
+        [mas_usdsgd, fred_usdsgd, world_bank_usdsgd], how="align"
+    ).select(
+        pl.col("date"),
+        pl.col("usd_sgd_mas")
+        .fill_null(pl.col("usd_sgd_fred"))
+        .fill_null(pl.col("usd_sgd_wb"))
+        .alias("usdsgd"),
+    )
+    usdsgd.write_csv("data/usdsgd.csv")
     return usdsgd
 
 
+def load_usdsgd():
+    return pl.read_csv(
+        "data/usdsgd.csv", schema={"date": pl.Date, "usdsgd": pl.Float64}
+    )
+
+
+def download_mas_swap_points():
+    res = requests.get(
+        "https://www.mas.gov.sg/api/v1/MAS/chart/rev/swappoint",
+        impersonate="firefox",
+    )
+    res.raise_for_status()
+    df = (
+        pl.DataFrame(
+            res.json()["elements"],
+            ["dy", "month1", "month3", "month6"],
+        )
+        .select(
+            pl.col("dy").str.to_date().alias("date"),
+            pl.all().exclude("dy"),
+        )
+        .reverse()
+    )
+    df.write_csv("data/sgd_swap_points.csv")
+    return df
+
+
 def load_mas_swap_points():
-    df = pl.read_csv("data/sgd_swap_points.csv", schema_overrides={"date": pl.Date})
-    if (
-        df.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(0, roll="backward")
-        .dt.offset_by(pl.format("{}d", pl.lit(8) - pl.col("date").dt.weekday()))
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-    ):
-        try:
-            res = requests.get(
-                "https://www.mas.gov.sg/api/v1/MAS/chart/rev/swappoint",
-                impersonate="firefox",
-            )
-            res.raise_for_status()
-            df = (
-                pl.DataFrame(
-                    res.json()["elements"],
-                    ["dy", "month1", "month3", "month6"],
-                )
-                .select(
-                    pl.col("dy").str.to_date().alias("date"),
-                    pl.all().exclude("dy"),
-                )
-                .reverse()
-            )
-            df.write_csv("data/sgd_swap_points.csv")
-        except requests.errors.RequestsError as e:
-            print(f"Failed to fetch data: {e}")
+    return pl.read_csv("data/sgd_swap_points.csv", schema_overrides={"date": pl.Date})
+
+
+def download_sgd_neer():
+    res = requests.get(
+        "https://www.mas.gov.sg/api/v1/MAS/chart/rev/sneer",
+        impersonate="firefox",
+    )
+    res.raise_for_status()
+    df = (
+        pl.DataFrame(
+            res.json()["elements"],
+            ["date", "value"],
+        )
+        .select(
+            pl.col("date").str.to_date(),
+            pl.col("value").cast(pl.Float64).alias("sgd_neer"),
+        )
+        .reverse()
+    )
+    df.write_csv("data/sgd_neer.csv")
     return df
 
 
 def load_sgd_neer():
-    df = pl.read_csv("data/sgd_neer.csv", schema_overrides={"date": pl.Date})
-    if (
-        df.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(0, roll="backward")
-        .dt.offset_by(pl.format("{}d", pl.lit(12) - pl.col("date").dt.weekday()))
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-    ):
-        try:
-            res = requests.get(
-                "https://www.mas.gov.sg/api/v1/MAS/chart/rev/sneer",
-                impersonate="firefox",
-            )
-            res.raise_for_status()
-            df = (
-                pl.DataFrame(
-                    res.json()["elements"],
-                    ["date", "value"],
-                )
-                .select(
-                    pl.col("date").str.to_date(),
-                    pl.col("value").cast(pl.Float64).alias("sgd_neer"),
-                )
-                .reverse()
-            )
-            df.write_csv("data/sgd_neer.csv")
-        except requests.errors.RequestsError as e:
-            print(f"Failed to fetch data: {e}")
-    return df
+    return pl.read_csv("data/sgd_neer.csv", schema_overrides={"date": pl.Date})
 
 
 def download_sgd_interest_rates():
@@ -646,6 +579,7 @@ def download_sgd_interest_rates():
         headers={"keyid": os.environ["MAS_INTEREST_RATE_API_KEY"]},
         timeout=20,
     )
+    sgd_interest_rates_response.raise_for_status()
 
     df = (
         pl.read_json(
@@ -694,16 +628,6 @@ def load_sgd_interest_rates():
             "sora": pl.Decimal(6, 4),
         },
     )
-    if (
-        mas_sgd_interest_rates.get_column("date")
-        .dt.add_business_days(1, roll="forward")
-        .dt.month_end()
-        .dt.add_business_days(1, roll="backward")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "MAS_INTEREST_RATE_API_KEY" in os.environ
-    ):
-        mas_sgd_interest_rates = download_sgd_interest_rates()
 
     interbank_rates = (
         mas_sgd_interest_rates.sort("date")
@@ -837,6 +761,7 @@ def download_sg_cpi():
         impersonate="firefox",
         timeout=20,
     )
+    sg_cpi_response.raise_for_status()
     sg_cpi = (
         pl.read_json(sg_cpi_response.content)["Data"]
         .struct.unnest()["row"]
@@ -858,38 +783,20 @@ def download_sg_cpi():
 
 
 def load_sg_cpi():
-    sg_cpi = pl.read_csv("data/sg_cpi.csv", schema={"date": pl.Date, "cpi": pl.Float64})
-    if (
-        sg_cpi.get_column("date")
-        .dt.offset_by("1mo")
-        .dt.month_end()
-        .dt.offset_by("23d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-    ):
-        try:
-            sg_cpi = download_sg_cpi()
-        except JSONDecodeError:
-            return sg_cpi
-    return sg_cpi
+    return pl.read_csv("data/sg_cpi.csv", schema={"date": pl.Date, "cpi": pl.Float64})
+
+
+def download_us_cpi():
+    us_cpi = get_fred_series("CPIAUCNS").select(
+        pl.col("date").dt.month_end().dt.add_business_days(0, roll="backward"),
+        pl.col("CPIAUCNS").alias("cpi"),
+    )
+    us_cpi.write_csv("data/us_cpi.csv")
+    return us_cpi
 
 
 def load_us_cpi():
     us_cpi = pl.read_csv("data/us_cpi.csv", schema={"date": pl.Date, "cpi": pl.Float64})
-    if (
-        us_cpi.get_column("date")
-        .dt.offset_by("1mo")
-        .dt.month_end()
-        .dt.offset_by("15d")
-        .lt(datetime.datetime.now(tz=datetime.UTC).date())
-        .last()
-        and "FRED_API_KEY" in os.environ
-    ):
-        us_cpi = get_fred_series("CPIAUCNS").select(
-            pl.col("date").dt.month_end().dt.add_business_days(0, roll="backward"),
-            pl.col("CPIAUCNS").alias("cpi"),
-        )
-        us_cpi.write_csv("data/us_cpi.csv")
     return us_cpi.interpolate()
 
 
@@ -1094,7 +1001,17 @@ def download_yf_data(ticker_str: str) -> pl.DataFrame:
 
 __all__ = [
     "add_bmonth_end",
+    "download_fed_funds_rate",
+    "download_fred_usd_fx_async",
     "download_ft_data",
+    "download_mas_sgd_fx",
+    "download_mas_swap_points",
+    "download_sg_cpi",
+    "download_sgd_interest_rates",
+    "download_sgd_neer",
+    "download_us_cpi",
+    "download_us_treasury_rates_async",
+    "download_usdsgd",
     "download_yf_data",
     "fast_bday_downsample",
     "fast_bday_upsample",
@@ -1103,7 +1020,7 @@ __all__ = [
     "load_cpi",
     "load_fed_funds_rate",
     "load_fed_funds_returns",
-    "load_fred_usd_fx_async",
+    "load_fred_usd_fx",
     "load_mas_sgd_fx",
     "load_mas_swap_points",
     "load_sg_cpi",
@@ -1113,8 +1030,8 @@ __all__ = [
     "load_sgs_rates",
     "load_sgs_returns",
     "load_us_cpi",
-    "load_us_treasury_rates_async",
-    "load_us_treasury_returns_async",
+    "load_us_treasury_rates",
+    "load_us_treasury_returns",
     "load_usdsgd",
     "pchip_daily_upsample",
     "read_ft_data",
