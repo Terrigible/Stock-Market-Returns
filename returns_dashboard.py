@@ -1164,11 +1164,7 @@ def show_backtest_strategy_modal(
     if not traces:
         return False, {}
 
-    title = (
-        pl.DataFrame()
-        .with_columns(clicked_date_expr.dt.strftime("%b %Y").alias("date"))
-        .item()
-    )
+    title = pl.select(clicked_date_expr.dt.strftime("%b %Y").alias("date")).item()
 
     return True, {
         "data": traces,

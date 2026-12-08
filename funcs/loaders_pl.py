@@ -255,7 +255,7 @@ async def load_us_treasury_rates_async():
 
 async def load_us_treasury_returns_async():
     treasury_rates = await load_us_treasury_rates_async()
-    treasury_returns = pl.DataFrame().with_columns(treasury_rates["date"])
+    treasury_returns = treasury_rates.select("date")
     duration_str_to_duration = {
         "1MO": 1,
         "3MO": 3,
@@ -786,7 +786,7 @@ def load_sgs_rates():
 
 def load_sgs_returns():
     sgs_rates = load_sgs_rates()
-    sgs_returns = pl.DataFrame().with_columns(sgs_rates["date"])
+    sgs_returns = sgs_rates.select("date")
     # Formula taken from https://portfoliooptimizer.io/blog/the-mathematics-of-bonds-simulating-the-returns-of-constant-maturity-government-bond-etfs/
     for duration in sgs_rates.drop("date").columns:
         rates = sgs_rates.select(duration).with_columns(pl.col(duration).truediv(100))
