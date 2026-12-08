@@ -2,7 +2,7 @@ from datetime import datetime
 from decimal import Decimal
 from functools import reduce
 from itertools import cycle
-from typing import TypedDict
+from typing import Literal, TypedDict
 
 import dash_bootstrap_components as dbc
 import numpy as np
@@ -25,8 +25,9 @@ from pydantic import Json, TypeAdapter, ValidationError
 
 from funcs.calcs_numpy import compute_bootstrap_max_drawdown
 from funcs.loaders_pl import (
+    TickerValidationStatus,
     add_bmonth_end,
-    get_ft_symbol_info,
+    validate_ft_ticker,
     validate_yf_ticker,
 )
 from layout import app_layout
@@ -242,19 +243,35 @@ def add_index(
     return selected_securities, selected_securities_options
 
 
+class InvalidCacheEntry(TypedDict):
+    status: Literal["invalid"]
+
+
+class YfValidCacheEntry(TypedDict):
+    status: Literal["valid"]
+    ticker: str
+    currency: str | None
+
+
+class FtValidCacheEntry(TypedDict):
+    status: Literal["valid"]
+    security_json: str
+
+
+type YfValidationCacheEntry = YfValidCacheEntry | InvalidCacheEntry
+type FtValidationCacheEntry = FtValidCacheEntry | InvalidCacheEntry
+
+
 @callback(
     Output("selected-securities", "value", allow_duplicate=True),
     Output("selected-securities", "options", allow_duplicate=True),
-    Output("yf-valid-securities-store", "data"),
-    Output("yf-ticker-currency-store", "data"),
+    Output("yf-validation-store", "data"),
     Input("add-yf-security-button", "n_clicks"),
     State("selected-securities", "value"),
     State("selected-securities", "options"),
     State("yf-security-input", "value"),
     State("yf-security-tax-treatment-selection", "value"),
-    State("yf-invalid-securities-store", "data"),
-    State("yf-valid-securities-store", "data"),
-    State("yf-ticker-currency-store", "data"),
+    State("yf-validation-store", "data"),
     prevent_initial_call=True,
     running=[(Output("add-yf-security-button", "disabled"), True, False)],
 )
@@ -264,139 +281,132 @@ def add_yf_security(
     selected_securities_options: dict[str, str],
     yf_security: str | None,
     tax_treatment: TaxTreatment,
-    yf_invalid_ticker_store: list[str],
-    yf_valid_ticker_store: dict[str, str],
-    yf_ticker_currency_store: dict[str, str | None],
+    yf_validation_store: dict[str, YfValidationCacheEntry],
 ):
     if not yf_security:
-        return no_update
+        return no_update, no_update, no_update
     if ";" in yf_security:
         set_props("toast-store", {"data": "Invalid character: ;"})
-        return no_update
-    if yf_security in yf_invalid_ticker_store:
+        return no_update, no_update, no_update
+
+    entry = yf_validation_store.get(yf_security)
+    store_updated = False
+
+    if entry is None:
+        result = validate_yf_ticker(yf_security)
+        if result["status"] == TickerValidationStatus.ERROR:
+            set_props(
+                "toast-store",
+                {"data": "Could not verify ticker right now. Please try again."},
+            )
+            return no_update, no_update, no_update
+        if result["status"] == TickerValidationStatus.INVALID:
+            yf_validation_store[yf_security] = {"status": "invalid"}
+            set_props("toast-store", {"data": "The selected ticker is not available"})
+            return no_update, no_update, yf_validation_store
+
+        validated_ticker = result["ticker"]
+        currency = result["currency"]
+        if currency is None:
+            set_props(
+                "toast-store",
+                {
+                    "data": "The selected ticker does not have currency information. Defaulting to USD."
+                },
+            )
+        valid_entry: YfValidCacheEntry = {
+            "status": "valid",
+            "ticker": validated_ticker,
+            "currency": currency,
+        }
+        yf_validation_store[yf_security] = valid_entry
+        yf_validation_store[validated_ticker] = valid_entry
+        entry = valid_entry
+        store_updated = True
+
+    if entry["status"] == "invalid":
         set_props("toast-store", {"data": "The selected ticker is not available"})
-        return no_update
-    if yf_security in yf_valid_ticker_store:
-        yf_security = yf_valid_ticker_store[yf_security]
-    if yf_security in yf_valid_ticker_store.values():
-        new_yf_security = YfSecurity(
-            ticker=yf_security,
-            currency=yf_ticker_currency_store[yf_security] or "USD",
-            tax_treatment=tax_treatment,
-        )
-        new_yf_security_json = new_yf_security.model_dump_json(exclude_none=True)
-        if new_yf_security_json in selected_securities:
-            return no_update
-        selected_securities.append(new_yf_security_json)
-        if new_yf_security_json not in selected_securities_options:
-            selected_securities_options[new_yf_security_json] = new_yf_security.label
-
-        return (selected_securities, selected_securities_options, no_update, no_update)
-
-    (validated_ticker, currency) = validate_yf_ticker(yf_security)
-
-    if validated_ticker is None:
-        yf_invalid_ticker_store.append(yf_security)
-        set_props("toast-store", {"data": "The selected ticker is not available"})
-        set_props("yf-invalid-securities-store", {"data": yf_invalid_ticker_store})
-        return no_update
-
-    if currency is None:
-        set_props(
-            "toast-store",
-            {
-                "data": "The selected ticker does not have currency information. Defaulting to USD."
-            },
-        )
-
-    yf_valid_ticker_store[yf_security] = validated_ticker
-    yf_ticker_currency_store[validated_ticker] = currency
+        return no_update, no_update, no_update
 
     new_yf_security = YfSecurity(
-        ticker=validated_ticker,
-        currency=currency or "USD",
+        ticker=entry["ticker"],
+        currency=entry["currency"] or "USD",
         tax_treatment=tax_treatment,
     )
     new_yf_security_json = new_yf_security.model_dump_json(exclude_none=True)
+    store_out = yf_validation_store if store_updated else no_update
+    if new_yf_security_json in selected_securities:
+        return no_update, no_update, store_out
     selected_securities.append(new_yf_security_json)
-    selected_securities_options[new_yf_security_json] = new_yf_security.label
+    if new_yf_security_json not in selected_securities_options:
+        selected_securities_options[new_yf_security_json] = new_yf_security.label
 
-    return (
-        selected_securities,
-        selected_securities_options,
-        yf_valid_ticker_store,
-        yf_ticker_currency_store,
-    )
+    return selected_securities, selected_securities_options, store_out
 
 
 @callback(
     Output("selected-securities", "value", allow_duplicate=True),
     Output("selected-securities", "options", allow_duplicate=True),
-    Output("ft-valid-securities-store", "data", allow_duplicate=True),
-    Output("ft-ticker-info-store", "data"),
+    Output("ft-validation-store", "data"),
     Input("add-ft-security-button", "n_clicks"),
     State("selected-securities", "value"),
     State("selected-securities", "options"),
     State("ft-security-input", "value"),
-    State("ft-invalid-securities-store", "data"),
-    State("ft-valid-securities-store", "data"),
-    State("ft-ticker-info-store", "data"),
+    State("ft-validation-store", "data"),
     prevent_initial_call=True,
     running=[(Output("add-ft-security-button", "disabled"), True, False)],
 )
 def add_ft_security(
     _,
     selected_securities: list[str],
-    selected_securities_options: dict,
-    ft_security: str,
-    ft_invalid_ticker_store: list[str],
-    ft_valid_ticker_store: dict[str, str],
-    ft_ticker_info_store: dict[str, str],
+    selected_securities_options: dict[str, str],
+    ft_security: str | None,
+    ft_validation_store: dict[str, FtValidationCacheEntry],
 ):
     if not ft_security:
-        return no_update
-    if ft_security in ft_invalid_ticker_store:
+        return no_update, no_update, no_update
+
+    entry = ft_validation_store.get(ft_security)
+    store_updated = False
+
+    if entry is None:
+        result = validate_ft_ticker(ft_security)
+        if result["status"] == TickerValidationStatus.ERROR:
+            set_props(
+                "toast-store",
+                {"data": "Could not verify ticker right now. Please try again."},
+            )
+            return no_update, no_update, no_update
+        if result["status"] == TickerValidationStatus.INVALID:
+            ft_validation_store[ft_security] = {"status": "invalid"}
+            set_props("toast-store", {"data": "The selected ticker is not available"})
+            return no_update, no_update, ft_validation_store
+
+        new_ft_security = FtSecurity.from_ft_symbol_info(result["info"])
+        new_ft_security_str = new_ft_security.model_dump_json(exclude_none=True)
+        valid_entry: FtValidCacheEntry = {
+            "status": "valid",
+            "security_json": new_ft_security_str,
+        }
+        ft_validation_store[ft_security] = valid_entry
+        ft_validation_store[new_ft_security.ticker] = valid_entry
+        entry = valid_entry
+        store_updated = True
+
+    if entry["status"] == "invalid":
         set_props("toast-store", {"data": "The selected ticker is not available"})
-        return no_update
-    if ft_security in ft_valid_ticker_store:
-        ft_security = ft_valid_ticker_store[ft_security]
-    if ft_security in ft_ticker_info_store:
-        new_ft_security_str = ft_ticker_info_store[ft_security]
-        if new_ft_security_str in selected_securities:
-            return no_update
-        selected_securities.append(new_ft_security_str)
-        if new_ft_security_str not in selected_securities_options:
-            new_ft_security = FtSecurity.model_validate_json(new_ft_security_str)
-            selected_securities_options[new_ft_security_str] = new_ft_security.label
-        return (
-            selected_securities,
-            selected_securities_options,
-            no_update,
-            no_update,
-        )
+        return no_update, no_update, no_update
 
-    symbol_info = get_ft_symbol_info(ft_security)
-    if symbol_info is None:
-        ft_invalid_ticker_store.append(ft_security)
-        set_props("toast-store", {"data": "The selected ticker is not available"})
-        set_props("ft-invalid-securities-store", {"data": ft_invalid_ticker_store})
-        return no_update
-
-    new_ft_security = FtSecurity.from_ft_symbol_info(symbol_info)
-
-    ft_valid_ticker_store[ft_security] = new_ft_security.ticker
-
-    new_ft_security_str = new_ft_security.model_dump_json(exclude_none=True)
-    ft_ticker_info_store[new_ft_security.ticker] = new_ft_security_str
+    new_ft_security_str = entry["security_json"]
+    store_out = ft_validation_store if store_updated else no_update
+    if new_ft_security_str in selected_securities:
+        return no_update, no_update, store_out
     selected_securities.append(new_ft_security_str)
-    selected_securities_options[new_ft_security_str] = new_ft_security.label
+    if new_ft_security_str not in selected_securities_options:
+        new_ft_security = FtSecurity.model_validate_json(new_ft_security_str)
+        selected_securities_options[new_ft_security_str] = new_ft_security.label
 
-    return (
-        selected_securities,
-        selected_securities_options,
-        ft_valid_ticker_store,
-        ft_ticker_info_store,
-    )
+    return selected_securities, selected_securities_options, store_out
 
 
 @callback(
