@@ -116,6 +116,7 @@ def get_fred_series(series_id: str):
             "file_type": "json",
         },
         impersonate="chrome",
+        timeout=20,
     )
     res.raise_for_status()
     return (
@@ -182,7 +183,7 @@ def load_fed_funds_returns():
 
 async def download_us_treasury_rates_async():
     durations = ["1MO", "3MO", "6MO", "1", "2", "3", "5", "7", "10", "20", "30"]
-    async with requests.AsyncSession() as session:
+    async with requests.AsyncSession(timeout=20) as session:
         tasks = (
             session.get(
                 "https://api.stlouisfed.org/fred/series/observations",
@@ -415,7 +416,7 @@ async def download_fred_usd_fx_async():
         "GBP": "DEXUSUK",
         "1_CAD": "DEXCAUS",
     }
-    async with requests.AsyncSession() as session:
+    async with requests.AsyncSession(timeout=20) as session:
         tasks = (
             session.get(
                 "https://api.stlouisfed.org/fred/series/observations",
@@ -479,9 +480,7 @@ def read_worldbank_usdsgd() -> pl.DataFrame:
     )
 
 
-def load_worldbank_usdsgd(fred_usdsgd: pl.DataFrame | None = None):
-    if fred_usdsgd is None:
-        fred_usdsgd = download_fred_usdsgd()
+def _splice_worldbank_usdsgd(fred_usdsgd: pl.DataFrame):
     return pl.concat(
         [
             read_worldbank_usdsgd()
@@ -495,13 +494,17 @@ def load_worldbank_usdsgd(fred_usdsgd: pl.DataFrame | None = None):
 
 
 def download_usdsgd(mas_sgd_fx: pl.DataFrame | None = None):
+    """Download and combine MAS, FRED, and World Bank USD/SGD rates into `data/usdsgd.csv`.
+
+    When `mas_sgd_fx` is omitted, downloads fresh MAS FX data (also refreshing `data/sgd_fx.csv`).
+    """
+    if mas_sgd_fx is None:
+        mas_sgd_fx = download_mas_sgd_fx()
     fred_usdsgd = download_fred_usdsgd()
-    world_bank_usdsgd = load_worldbank_usdsgd(fred_usdsgd).rename(
+    world_bank_usdsgd = _splice_worldbank_usdsgd(fred_usdsgd).rename(
         {"usd_sgd": "usd_sgd_wb"}
     )
     fred_usdsgd = fred_usdsgd.rename({"usd_sgd": "usd_sgd_fred"})
-    if mas_sgd_fx is None:
-        mas_sgd_fx = download_mas_sgd_fx()
     mas_usdsgd = mas_sgd_fx.select(["date", "USD"]).rename({"USD": "usd_sgd_mas"})
     usdsgd = pl.concat(
         [mas_usdsgd, fred_usdsgd, world_bank_usdsgd], how="align"
@@ -526,6 +529,7 @@ def download_mas_swap_points():
     res = requests.get(
         "https://www.mas.gov.sg/api/v1/MAS/chart/rev/swappoint",
         impersonate="firefox",
+        timeout=20,
     )
     res.raise_for_status()
     df = (
@@ -551,6 +555,7 @@ def download_sgd_neer():
     res = requests.get(
         "https://www.mas.gov.sg/api/v1/MAS/chart/rev/sneer",
         impersonate="firefox",
+        timeout=20,
     )
     res.raise_for_status()
     df = (
