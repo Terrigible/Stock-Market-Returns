@@ -222,17 +222,7 @@ app_layout = html.Div(
                                     id="yf-security-selection-container",
                                 ),
                                 dcc.Store(
-                                    id="yf-invalid-securities-store",
-                                    storage_type="memory",
-                                    data=[],
-                                ),
-                                dcc.Store(
-                                    id="yf-valid-securities-store",
-                                    storage_type="memory",
-                                    data={},
-                                ),
-                                dcc.Store(
-                                    id="yf-ticker-currency-store",
+                                    id="yf-validation-store",
                                     storage_type="memory",
                                     data={},
                                 ),
@@ -275,17 +265,7 @@ app_layout = html.Div(
                                     id="ft-security-selection-container",
                                 ),
                                 dcc.Store(
-                                    id="ft-invalid-securities-store",
-                                    storage_type="memory",
-                                    data=[],
-                                ),
-                                dcc.Store(
-                                    id="ft-valid-securities-store",
-                                    storage_type="memory",
-                                    data={},
-                                ),
-                                dcc.Store(
-                                    id="ft-ticker-info-store",
+                                    id="ft-validation-store",
                                     storage_type="memory",
                                     data={},
                                 ),
