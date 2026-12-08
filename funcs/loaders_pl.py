@@ -1,16 +1,22 @@
 import asyncio
 import datetime
 import json
+import logging
 import os
 import re
+from enum import StrEnum
 from functools import lru_cache
-from typing import TypedDict
+from json import JSONDecodeError
+from typing import Literal, TypedDict
 
 import polars as pl
 import yfinance as yf
 from bs4 import BeautifulSoup
 from curl_cffi import requests
 from scipy.interpolate import pchip_interpolate
+from yfinance.exceptions import YFException, YFTickerMissingError
+
+logger = logging.getLogger(__name__)
 
 
 def fast_bday_upsample(df: pl.DataFrame) -> pl.DataFrame:
@@ -967,25 +973,85 @@ def download_ft_data(symbol: str, issue_type: str, inception_date: str) -> pl.Da
         return df
 
 
-def validate_yf_ticker(
-    input_ticker: str,
-) -> tuple[
-    str | None,
-    str | None,
-]:
-    ticker = yf.Ticker(input_ticker)
-    if len(ticker.info) < 10:
-        return (None, None)
+class TickerValidationStatus(StrEnum):
+    VALID = "valid"
+    INVALID = "invalid"
+    ERROR = "error"
 
-    validated_ticker = ticker.ticker
-    if not validated_ticker:
-        return (None, None)
-    if "currency" not in ticker.history_metadata:
-        currency = None
-    else:
-        currency: str | None = ticker.history_metadata.get("currency")
 
-    return (validated_ticker, currency)
+class TickerInvalidResult(TypedDict):
+    status: Literal[TickerValidationStatus.INVALID]
+
+
+class TickerErrorResult(TypedDict):
+    status: Literal[TickerValidationStatus.ERROR]
+
+
+class YfValidResult(TypedDict):
+    status: Literal[TickerValidationStatus.VALID]
+    ticker: str
+    currency: str | None
+
+
+type YfValidationResult = YfValidResult | TickerInvalidResult | TickerErrorResult
+
+
+class FtValidResult(TypedDict):
+    status: Literal[TickerValidationStatus.VALID]
+    info: FtSymbolInfo
+
+
+type FtValidationResult = FtValidResult | TickerInvalidResult | TickerErrorResult
+
+
+def validate_ft_ticker(symbol: str) -> FtValidationResult:
+    try:
+        info = get_ft_symbol_info(symbol)
+    except (requests.errors.RequestsError, ValueError, KeyError) as exc:
+        logger.warning("Failed to validate FT ticker %s: %s", symbol, exc)
+        return {"status": TickerValidationStatus.ERROR}
+    if info is None:
+        return {"status": TickerValidationStatus.INVALID}
+    return {"status": TickerValidationStatus.VALID, "info": info}
+
+
+def validate_yf_ticker(input_ticker: str) -> YfValidationResult:
+    try:
+        ticker = yf.Ticker(input_ticker)
+        info = ticker.info
+        if not isinstance(info, dict) or len(info) < 10:
+            return {"status": TickerValidationStatus.INVALID}
+
+        validated_ticker = ticker.ticker
+        if not validated_ticker:
+            return {"status": TickerValidationStatus.INVALID}
+
+        history_metadata = ticker.history_metadata
+        currency: str | None = (
+            history_metadata.get("currency")
+            if isinstance(history_metadata, dict) and "currency" in history_metadata
+            else None
+        )
+    except YFTickerMissingError:
+        return {"status": TickerValidationStatus.INVALID}
+    except (
+        YFException,
+        requests.errors.RequestsError,
+        JSONDecodeError,
+        ValueError,
+        KeyError,
+        OSError,
+    ) as exc:
+        logger.warning(
+            "Failed to validate Yahoo Finance ticker %s: %s", input_ticker, exc
+        )
+        return {"status": TickerValidationStatus.ERROR}
+
+    return {
+        "status": TickerValidationStatus.VALID,
+        "ticker": validated_ticker,
+        "currency": currency,
+    }
 
 
 @lru_cache
@@ -1005,6 +1071,10 @@ def download_yf_data(ticker_str: str) -> pl.DataFrame:
 
 
 __all__ = [
+    "FtSymbolInfo",
+    "FtValidationResult",
+    "TickerValidationStatus",
+    "YfValidationResult",
     "add_bmonth_end",
     "download_fed_funds_rate",
     "download_fred_usd_fx_async",
@@ -1044,5 +1114,6 @@ __all__ = [
     "read_msci_data",
     "read_shiller_sp500_data",
     "resample_bme",
+    "validate_ft_ticker",
     "validate_yf_ticker",
 ]
