@@ -1,4 +1,3 @@
-import asyncio
 from decimal import ROUND_HALF_UP, Decimal
 from functools import lru_cache, reduce
 from glob import glob
@@ -34,11 +33,11 @@ from funcs.loaders_pl import (
     fast_bday_upsample,
     load_cpi,
     load_fed_funds_returns,
-    load_fred_usd_fx_async,
+    load_fred_usd_fx,
     load_mas_sgd_fx,
     load_sgd_interest_rates_returns,
     load_sgs_returns,
-    load_us_treasury_returns_async,
+    load_us_treasury_returns,
     load_usdsgd,
     pchip_daily_upsample,
     read_ft_data,
@@ -93,7 +92,7 @@ def convert_price(
         )
 
     usd_fx = (
-        asyncio.run(load_fred_usd_fx_async())
+        load_fred_usd_fx()
         .sort("date")
         .upsample("date", every="1d", maintain_order=True)
         .fill_null(strategy="forward")
@@ -228,7 +227,7 @@ class FredTreasurySecurity(BaseSecurity):
 
     def load_data(self, interval: Interval):
         df = (
-            asyncio.run(load_us_treasury_returns_async())
+            load_us_treasury_returns()
             .select("date", pl.col(self.us_treasury_duration).alias("price"))
             .drop_nulls()
             .pipe(fast_bday_downsample)
