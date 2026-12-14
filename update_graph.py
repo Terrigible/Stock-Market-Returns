@@ -110,6 +110,28 @@ def _get_scaling_factor(
     return scaling_factor
 
 
+def _autoscale_y_range(
+    df: pl.DataFrame,
+    start_date: str,
+    end_date: str,
+    log_scale: bool,
+) -> list[float]:
+    filtered = df.filter(
+        filter_start_date(start_date) & filter_end_date(end_date)
+    ).drop("date")
+
+    min_val = filtered.min().min_horizontal().item()
+    max_val = filtered.max().max_horizontal().item()
+    if log_scale:
+        min_val = float(np.log10(min_val))
+        max_val = float(np.log10(max_val))
+    else:
+        min_val = float(min_val)
+        max_val = float(max_val)
+    span = max_val - min_val
+    return [min_val - span * 0.055, max_val + span * 0.055]
+
+
 def update_price_graph(
     df: pl.DataFrame,
     trace_colourmap: dict[str, str],
@@ -207,19 +229,7 @@ def update_price_graph(
             "portfolio-graph",
         ]
     ):
-        filtered = df.filter(
-            filter_start_date(start_date) & filter_end_date(end_date)
-        ).drop("date")
-
-        min_val = filtered.min().min_horizontal().item()
-        max_val = filtered.max().max_horizontal().item()
-        if log_scale:
-            min_val = np.log10(min_val)
-            max_val = np.log10(max_val)
-        yaxis_range = [
-            min_val - (max_val - min_val) * 0.055,
-            max_val + (max_val - min_val) * 0.055,
-        ]
+        yaxis_range = _autoscale_y_range(df, start_date, end_date, log_scale)
         layout.update(yaxis_range=yaxis_range)
 
         return data, layout
